@@ -11,10 +11,19 @@ import { setDetectedBrokerTimezone } from '../components/calendar/calendarUtils'
  * API 接口基址（带 /api 后缀）
  * 例：https://api.example.com/api  |  /api（生产同源） |  http://localhost:5000/api（开发）
  * 用途：apiClient 的 baseURL
+ *
+ * 说明：在 Vercel 生产域名（*.vercel.app）下，如果环境变量仍指向 onrender.com，
+ * 自动改走同源 /api（由 vercel.json 反向代理转发到 Render），避免部分网络直连 onrender.com 失败。
  */
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (
-  import.meta.env.DEV ? 'http://localhost:5000/api' : '/api'
-);
+const configuredApiBase = import.meta.env.VITE_API_BASE_URL?.trim();
+const isVercelHost =
+  typeof window !== 'undefined' &&
+  window.location.hostname.endsWith('.vercel.app');
+
+export const API_BASE_URL =
+  isVercelHost && configuredApiBase?.includes('onrender.com')
+    ? '/api'
+    : configuredApiBase || (import.meta.env.DEV ? 'http://localhost:5000/api' : '/api');
 
 /**
  * 服务端根 URL（不带 /api 后缀）

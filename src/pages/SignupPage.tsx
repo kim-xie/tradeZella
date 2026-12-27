@@ -30,7 +30,10 @@ const SignupPage: React.FC = () => {
       }
       
       const response = await axios.post(`${API_BASE_URL}/api/auth/register`, { name, email, password });
-      localStorage.setItem('token', response.data.token);
+      const token = response.data?.data?.token || response.data?.token;
+      if (token) {
+        localStorage.setItem('token', token);
+      }
       window.dispatchEvent(new Event('auth-change'));
       navigate('/');
     } catch (err: any) {

@@ -1,26 +1,107 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import Button from '../components/common/Button';
 import axios from 'axios';
-import { Eye, EyeOff } from 'lucide-react';
+import { Eye, EyeOff, Loader2 } from 'lucide-react';
 import { SERVER_BASE_URL as API_BASE_URL } from '../services/api';
 
 const LoginPage: React.FC = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [statusHint, setStatusHint] = useState('');
+  const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
-  const handleSignIn = async () => {
+  const resolveLoginError = (err: any): string => {
+    const status = err?.response?.status;
+    const serverMessage = err?.response?.data?.message;
+    const validationErrors = err?.response?.data?.errors;
+
+    if (status === 401 || serverMessage === 'Invalid credentials') {
+      return '邮箱或密码错误，请检查后重试。';
+    }
+    if (Array.isArray(validationErrors) && validationErrors.length > 0) {
+      return validationErrors.map((e: any) => e.msg || e.message).filter(Boolean).join('；') || '请检查输入的邮箱与密码格式。';
+    }
+    if (status && status >= 502) {
+      return '后端服务正在唤醒或暂时不可用，请 10 秒后重试。';
+    }
+    if (serverMessage) {
+      return serverMessage;
+    }
+    if (err?.code === 'ECONNABORTED') {
+      return '连接超时（后端可能正在冷启动唤醒中），请再次点击登录重试。';
+    }
+    return '网络连接失败，无法连接到服务器，请检查网络或稍后重试。';
+  };
+
+  const handleSignIn = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (loading) return;
+
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !password) {
+      setError('请输入邮箱地址和登录密码。');
+      return;
+    }
+
+    setLoading(true);
+    setError('');
+    setStatusHint('');
+
+    const slowTimer = window.setTimeout(() => {
+      setStatusHint('正在连接服务器（首次访问可能需唤醒后端服务，约 10–30 秒）...');
+    }, 3000);
+
+    const requestLogin = () =>
+      axios.post(
+        `${API_BASE_URL}/api/auth/login`,
+        { email: trimmedEmail, password },
+        { timeout: 30000 }
+      );
+
     try {
-      const response = await axios.post(`${API_BASE_URL}/api/auth/login`, { email, password });
-      console.log('Login response:', response.data);
-      localStorage.setItem('token', response.data?.data?.token);
+      let response;
+      try {
+        response = await requestLogin();
+      } catch (firstErr: any) {
+        const status = firstErr?.response?.status;
+        const isTransient =
+          !firstErr?.response ||
+          status === 502 ||
+          status === 503 ||
+          status === 504 ||
+          firstErr?.code === 'ECONNABORTED';
+
+        if (!isTransient) {
+          throw firstErr;
+        }
+
+        // Render 免费实例冷启动期间首次请求可能超时/502，短暂等待后自动重试一次
+        setStatusHint('后端服务唤醒中，正在自动重试登录...');
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        response = await requestLogin();
+      }
+
+      const token = response.data?.data?.token || response.data?.token;
+      if (!token) {
+        throw new Error('登录响应缺少凭证，请稍后重试。');
+      }
+      localStorage.setItem('token', token);
       window.dispatchEvent(new Event('auth-change'));
-      navigate('/');
+
+      const redirect = searchParams.get('redirect');
+      const safeRedirect = redirect && redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/';
+      navigate(safeRedirect);
     } catch (err: any) {
-      setError(err.response?.data?.message || 'An error occurred.');
+      setError(resolveLoginError(err));
+    } finally {
+      window.clearTimeout(slowTimer);
+      setLoading(false);
+      setStatusHint('');
     }
   };
 
@@ -40,8 +121,9 @@ const LoginPage: React.FC = () => {
 
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
         <div className="bg-white dark:bg-gray-800 py-8 px-4 shadow sm:rounded-lg sm:px-10">
-          <div className="space-y-6">
-            {error && <p className="text-red-500 text-center">{error}</p>}
+          <form className="space-y-6" onSubmit={handleSignIn}>
+            {error && <p className="text-red-500 text-sm text-center">{error}</p>}
+            {statusHint && <p className="text-purple-600 dark:text-purple-400 text-xs text-center">{statusHint}</p>}
             <div>
               <label htmlFor="email" className="block text-sm font-medium text-gray-700 dark:text-gray-300">
                 邮箱地址
@@ -115,8 +197,15 @@ const LoginPage: React.FC = () => {
             </div>
 
             <div>
-              <Button variant="gradient" className="w-full py-2.5 font-bold" onClick={handleSignIn}>
-                立即登录
+              <Button type="submit" variant="gradient" className="w-full py-2.5 font-bold" disabled={loading}>
+                {loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                    登录中...
+                  </>
+                ) : (
+                  '立即登录'
+                )}
               </Button>
             </div>
             <div className="mt-6">
@@ -143,7 +232,7 @@ const LoginPage: React.FC = () => {
                 </a>
               </div>
             </div>
-          </div>
+          </form>
         </div>
       </div>
     </div>

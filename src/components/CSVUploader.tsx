@@ -294,7 +294,9 @@ const CSVUploader: React.FC<CSVUploaderProps> = ({ onUploadSuccess }) => {
     downloadFile(csvContent, "mt5_report_sample.csv", "text/csv");
   };
 
-  const apiEndpointUrl = `${API_BASE_URL}/api`;
+  const apiEndpointUrl = API_BASE_URL
+    ? `${API_BASE_URL}/api`
+    : (typeof window !== 'undefined' ? `${window.location.origin}/api` : 'http://localhost:5000/api');
 
   return (
     <div className="p-5 border-t border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-navy-900/50 rounded-xl mt-6">

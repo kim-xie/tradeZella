@@ -2,8 +2,7 @@ import React, { useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import Button from '../components/common/Button';
 import axios from 'axios';
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+import { SERVER_BASE_URL as API_BASE_URL } from '../services/api';
 
 const ResetPasswordPage: React.FC = () => {
   const [password, setPassword] = useState('');
