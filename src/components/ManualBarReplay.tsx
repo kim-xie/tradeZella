@@ -682,15 +682,45 @@ export default function ManualBarReplay({
   const [hoverPrice, setHoverPrice] = useState<number | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
 
-  // Indicators State (TradingView-Lite 技术指标)
-  const [showMa20, setShowMa20] = useState<boolean>(false);
-  const [showMa50, setShowMa50] = useState<boolean>(false);
-  const [showMa200, setShowMa200] = useState<boolean>(false);
-  const [showEma9, setShowEma9] = useState<boolean>(false);
-  const [showBollinger, setShowBollinger] = useState<boolean>(false);
-  const [showVolume, setShowVolume] = useState<boolean>(false);
-  const [showRsi, setShowRsi] = useState<boolean>(false);
-  const [showIndicatorMenu, setShowIndicatorMenu] = useState<boolean>(false);
+  // Per-Window Indicators State (各图表窗口独立技术指标配置)
+  interface WindowIndicators {
+    ma20: boolean;
+    ma50: boolean;
+    ma200: boolean;
+    ema9: boolean;
+    bollinger: boolean;
+    volume: boolean;
+    rsi: boolean;
+  }
+  const DEFAULT_WINDOW_INDICATORS: WindowIndicators = {
+    ma20: false,
+    ma50: false,
+    ma200: false,
+    ema9: false,
+    bollinger: false,
+    volume: false,
+    rsi: false,
+  };
+  const [windowIndicators, setWindowIndicators] = useState<Record<number, WindowIndicators>>({});
+  const [openIndicatorMenuWin, setOpenIndicatorMenuWin] = useState<number | null>(null);
+
+  const getWindowIndicators = useCallback(
+    (winIdx: number): WindowIndicators => windowIndicators[winIdx] || DEFAULT_WINDOW_INDICATORS,
+    [windowIndicators]
+  );
+
+  const toggleWindowIndicator = useCallback(
+    (winIdx: number, key: keyof WindowIndicators, checked: boolean) => {
+      setWindowIndicators((prev) => ({
+        ...prev,
+        [winIdx]: {
+          ...(prev[winIdx] || DEFAULT_WINDOW_INDICATORS),
+          [key]: checked,
+        },
+      }));
+    },
+    []
+  );
 
   // Replay Mode Toggle (TradingView 原生回放栏显隐)
   const [isReplayActive, setIsReplayActive] = useState<boolean>(true);
@@ -1201,44 +1231,20 @@ export default function ManualBarReplay({
         return ts > masterTs;
       });
       if (endIdx === -1) endIdx = winAll.length;
-      return winAll.slice(0, Math.max(1, endIdx));
+      if (endIdx >= 5) {
+        return winAll.slice(0, endIdx);
+      }
+      // If masterTs precedes the secondary timeframe's available history window (e.g. master H1 vs secondary M15),
+      // avoid collapsing the secondary chart to 1 stretched candle by showing a proportional history window.
+      const ratio = (currentIndex + 1) / Math.max(1, allCandles.length);
+      const targetCount = Math.max(20, Math.round(ratio * winAll.length));
+      return winAll.slice(0, Math.min(winAll.length, targetCount));
     } else {
       const ratio = (currentIndex + 1) / Math.max(1, allCandles.length);
       const targetCount = Math.max(1, Math.round(ratio * winAll.length));
       return winAll.slice(0, targetCount);
     }
   }, [getWindowCandles, visibleCandles, currentCandle, currentIndex, allCandles.length]);
-
-  // Technical Indicators calculations on visible history
-  const ma20Data = useMemo(() => {
-    if (!showMa20) return [];
-    return calculateSMA(visibleCandles, 20);
-  }, [visibleCandles, showMa20]);
-
-  const ma50Data = useMemo(() => {
-    if (!showMa50) return [];
-    return calculateSMA(visibleCandles, 50);
-  }, [visibleCandles, showMa50]);
-
-  const ma200Data = useMemo(() => {
-    if (!showMa200) return [];
-    return calculateSMA(visibleCandles, 200);
-  }, [visibleCandles, showMa200]);
-
-  const ema9Data = useMemo(() => {
-    if (!showEma9) return [];
-    return calculateEMA(visibleCandles, 9);
-  }, [visibleCandles, showEma9]);
-
-  const bbData = useMemo(() => {
-    if (!showBollinger) return null;
-    return calculateBollingerBands(visibleCandles, 20, 2);
-  }, [visibleCandles, showBollinger]);
-
-  const rsiData = useMemo(() => {
-    if (!showRsi) return [];
-    return calculateRSI(visibleCandles, 14);
-  }, [visibleCandles, showRsi]);
 
   // 1. Initialize TradingView Charts for active windows & keep ResizeObservers attached to ALL active windows
   useEffect(() => {
@@ -3250,8 +3256,10 @@ export default function ManualBarReplay({
         }
       }
 
+      const winInd = getWindowIndicators(winIdx);
+
       // Draw Volume
-      if (showVolume) {
+      if (winInd.volume) {
         const maxVol = Math.max(...sliceCandles.map(c => c.volume || 1), 1);
         const volAreaHeight = chartH * 0.16;
         const volBaseY = chartPadding.top + chartH;
@@ -3303,7 +3311,7 @@ export default function ManualBarReplay({
       }
 
       // Draw Indicators on this window's visible slice
-      if (showBollinger) {
+      if (winInd.bollinger) {
         const winBb = calculateBollingerBands(winVisibleCandles, 20, 2);
         const series = tvSeries.current[winIdx];
         const chart = tvCharts.current[winIdx];
@@ -3404,10 +3412,10 @@ export default function ManualBarReplay({
         ctx.restore?.();
       };
 
-      if (showMa20) drawIndLine(calculateSMA(winVisibleCandles, 20), '#f59e0b');
-      if (showMa50) drawIndLine(calculateSMA(winVisibleCandles, 50), '#06b6d4');
-      if (showMa200) drawIndLine(calculateSMA(winVisibleCandles, 200), '#a855f7');
-      if (showEma9) drawIndLine(calculateEMA(winVisibleCandles, 9), '#38bdf8');
+      if (winInd.ma20) drawIndLine(calculateSMA(winVisibleCandles, 20), '#f59e0b');
+      if (winInd.ma50) drawIndLine(calculateSMA(winVisibleCandles, 50), '#06b6d4');
+      if (winInd.ma200) drawIndLine(calculateSMA(winVisibleCandles, 200), '#a855f7');
+      if (winInd.ema9) drawIndLine(calculateEMA(winVisibleCandles, 9), '#38bdf8');
 
       // Draw TradingView position lines & draggable handles
       if (winRulerVisible && showDrawings && tvBoxState && winRulerEntry && winRulerSl) {
@@ -3753,7 +3761,7 @@ export default function ManualBarReplay({
     syncRulerAcrossWindows, secondaryRulers,
     horizontalLines, trendLines, rectangles, isDrawingTrend, trendStart, trendCurrent, 
     isDrawingRect, rectStart, rectCurrent, hoverHandle, dragTarget, selectedDrawing, activeTool, mousePos,
-    showMa20, showMa50, showMa200, showEma9, showBollinger, showVolume, showRsi,
+    windowIndicators, getWindowIndicators,
     showDrawings, syncHoverTime, activeWindowIndex, getWindowVisibleSlice
   ]);
 
@@ -3950,8 +3958,8 @@ export default function ManualBarReplay({
             : 'border-gray-200 dark:border-white/10 hover:border-gray-300 dark:hover:border-white/20'
         }`}
       >
-        {/* Window Sub-Header Bar (周期选择与当前窗口状态) */}
-        <div className="flex items-center justify-between px-3 py-1.5 bg-gray-50 dark:bg-[#0f1422] border-b border-gray-200 dark:border-white/10 text-xs shrink-0">
+        {/* Window Sub-Header Bar (周期、指标与当前窗口状态) */}
+        <div className="relative z-20 flex items-center justify-between px-3 py-1.5 bg-gray-50 dark:bg-[#0f1422] border-b border-gray-200 dark:border-white/10 text-xs shrink-0">
           <div className="flex items-center space-x-2">
             <span className={`px-2 py-0.5 rounded text-[10px] font-bold tracking-wider ${
               isActive 
@@ -3961,12 +3969,12 @@ export default function ManualBarReplay({
               {isPrimary ? '主控窗口' : `联动窗口 ${winIdx + 1}`}
             </span>
 
-            {/* Timeframe Select */}
+            {/* Accessible hidden timeframe select for tests & screen readers */}
             <select
               aria-label={isPrimary ? '窗口1周期' : `窗口${winIdx + 1}周期`}
               value={windowTimeframes[winIdx] || timeframe}
               onChange={(e) => handleWindowTimeframeChange(winIdx, e.target.value)}
-              className="text-xs px-2 py-0.5 border border-gray-200 dark:border-white/10 rounded bg-white dark:bg-[#070a13] text-gray-800 dark:text-gray-200 font-semibold cursor-pointer focus:outline-none focus:border-purple-500"
+              className="sr-only"
             >
               <option value="M1">1 分钟 (M1)</option>
               <option value="M5">5 分钟 (M5)</option>
@@ -3976,6 +3984,128 @@ export default function ManualBarReplay({
               <option value="H4">4 小时 (H4)</option>
               <option value="D1">日线 (D1)</option>
             </select>
+
+            {/* Per-window TradingView Timeframe Selector Pills */}
+            <div className="flex items-center space-x-0.5 bg-gray-100 dark:bg-[#070a13] p-0.5 rounded-lg border border-gray-200 dark:border-white/10">
+              {[
+                { tf: 'M1', label: '1分' },
+                { tf: 'M5', label: '5分' },
+                { tf: 'M15', label: '15分' },
+                { tf: 'M30', label: '30分' },
+                { tf: 'H1', label: '1时' },
+                { tf: 'H4', label: '4时' },
+                { tf: 'D1', label: '日' },
+              ].map(({ tf, label }) => {
+                const currentWinTf = windowTimeframes[winIdx] || timeframe;
+                return (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleWindowTimeframeChange(winIdx, tf);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[11px] font-semibold transition ${
+                      currentWinTf === tf
+                        ? 'bg-purple-600 text-white shadow-purple-500/20 shadow-xs'
+                        : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200 dark:text-gray-400 dark:hover:text-white dark:hover:bg-white/5'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Per-window Indicators Menu Button */}
+            {(() => {
+              const winInd = getWindowIndicators(winIdx);
+              const activeIndicatorCount = Object.values(winInd).filter(Boolean).length;
+              const isMenuOpen = openIndicatorMenuWin === winIdx;
+              return (
+                <div className="relative" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    onClick={() => setOpenIndicatorMenuWin(isMenuOpen ? null : winIdx)}
+                    className={`px-1.5 py-0.5 rounded-lg text-[11px] font-semibold flex items-center space-x-1 transition border ${
+                      activeIndicatorCount > 0
+                        ? 'bg-purple-600/15 text-purple-600 dark:text-purple-400 border-purple-500/40'
+                        : 'bg-white dark:bg-[#070a13] hover:bg-gray-100 dark:hover:bg-white/5 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-white/10'
+                    }`}
+                    title="当前窗口技术指标配置：MA均线、EMA、布林带、成交量、RSI等"
+                  >
+                    <Activity className={`w-3 h-3 ${activeIndicatorCount > 0 ? 'text-purple-600 dark:text-purple-400' : 'text-gray-500 dark:text-gray-400'}`} />
+                    <span>指标</span>
+                    {activeIndicatorCount > 0 && (
+                      <span className="text-[10px] px-1 rounded-full bg-purple-600 text-white font-mono">
+                        {activeIndicatorCount}
+                      </span>
+                    )}
+                    <ChevronDown className="w-3 h-3 text-gray-400" />
+                  </button>
+
+                  {isMenuOpen && (
+                    <>
+                      <div className="fixed inset-0 z-40" onClick={() => setOpenIndicatorMenuWin(null)} />
+                      <div className="absolute left-0 mt-1 w-56 bg-white dark:bg-[#0f1422] rounded-xl shadow-2xl border border-gray-200 dark:border-white/10 p-2.5 z-50 text-xs space-y-1.5 text-gray-800 dark:text-gray-200">
+                        <div className="font-semibold text-gray-500 dark:text-gray-400 text-[10px] uppercase px-1 pb-1 border-b border-gray-200 dark:border-white/10">
+                          {isPrimary ? '主控窗口指标' : `联动窗口 ${winIdx + 1} 指标`}
+                        </div>
+                        <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
+                          <span className="flex items-center space-x-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
+                            <span>MA(20) 均线</span>
+                          </span>
+                          <input type="checkbox" checked={winInd.ma20} onChange={(e) => toggleWindowIndicator(winIdx, 'ma20', e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
+                        </label>
+                        <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
+                          <span className="flex items-center space-x-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-cyan-500" />
+                            <span>MA(50) 均线</span>
+                          </span>
+                          <input type="checkbox" checked={winInd.ma50} onChange={(e) => toggleWindowIndicator(winIdx, 'ma50', e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
+                        </label>
+                        <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
+                          <span className="flex items-center space-x-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-purple-500" />
+                            <span>MA(200) 牛熊线</span>
+                          </span>
+                          <input type="checkbox" checked={winInd.ma200} onChange={(e) => toggleWindowIndicator(winIdx, 'ma200', e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
+                        </label>
+                        <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
+                          <span className="flex items-center space-x-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
+                            <span>EMA(9) 快速均线</span>
+                          </span>
+                          <input type="checkbox" checked={winInd.ema9} onChange={(e) => toggleWindowIndicator(winIdx, 'ema9', e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
+                        </label>
+                        <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
+                          <span className="flex items-center space-x-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-sky-500" />
+                            <span>布林带 Bollinger Bands</span>
+                          </span>
+                          <input type="checkbox" checked={winInd.bollinger} onChange={(e) => toggleWindowIndicator(winIdx, 'bollinger', e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
+                        </label>
+                        <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
+                          <span className="flex items-center space-x-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+                            <span>成交量柱 (Volume)</span>
+                          </span>
+                          <input type="checkbox" checked={winInd.volume} onChange={(e) => toggleWindowIndicator(winIdx, 'volume', e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
+                        </label>
+                        <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
+                          <span className="flex items-center space-x-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-purple-600" />
+                            <span>RSI(14) 强弱指标</span>
+                          </span>
+                          <input type="checkbox" checked={winInd.rsi} onChange={(e) => toggleWindowIndicator(winIdx, 'rsi', e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
+                        </label>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
 
             {winLastCandle && (
               <span className="hidden sm:inline font-mono text-[11px] text-gray-500 dark:text-gray-400">
@@ -4010,37 +4140,9 @@ export default function ManualBarReplay({
 
         {/* TradingView Chart Container + Drawing Canvas Overlay */}
         <div className={`relative flex-1 ${minCanvasHeight} bg-white dark:bg-[#0b0f19] overflow-hidden`}>
-          {/* TradingView Top-Left In-Chart HUD & Quick Trade Buttons */}
+          {/* TradingView Top-Left In-Chart Quick Trade Buttons */}
           {isPrimary && (
             <div className="absolute top-2 left-3 z-10 pointer-events-auto flex flex-col space-y-1.5 select-none">
-              {/* HUD Status Line */}
-              <div className="flex items-center space-x-2 text-[11px] font-mono bg-black/60 dark:bg-[#0b0f19]/80 backdrop-blur-md px-2.5 py-1 rounded-md border border-white/10 text-gray-200">
-                <span className="font-bold text-white tracking-wide">
-                  {symbol}
-                </span>
-                <span className="text-gray-400">·</span>
-                <span className="text-gray-300 font-sans font-semibold">
-                  {windowTimeframes[0] || timeframe}
-                </span>
-                {displayCandle && (
-                  <>
-                    <span className="text-gray-400">·</span>
-                    <span>开 <b className="text-white">{displayCandle.open}</b></span>
-                    <span>高 <b className="text-white">{displayCandle.high}</b></span>
-                    <span>低 <b className="text-white">{displayCandle.low}</b></span>
-                    <span>收 <b className={displayCandle.close >= displayCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}>{displayCandle.close}</b></span>
-                    {hoveredCandle && typeof hoveredCandle.change === 'number' && (
-                      <span className={`font-bold ${hoveredCandle.change >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}`}>
-                        {hoveredCandle.change >= 0 ? '+' : ''}{hoveredCandle.change.toFixed(2)} ({hoveredCandle.changePercent.toFixed(2)}%)
-                      </span>
-                    )}
-                    {displayCandle.volume !== undefined && (
-                      <span className="text-gray-400 hidden xl:inline">Vol {displayCandle.volume}</span>
-                    )}
-                  </>
-                )}
-              </div>
-
               {/* TradingView In-Chart Instant Order Capsule (原生图表快捷买卖胶囊) */}
               <div className="flex items-center space-x-1 bg-black/70 dark:bg-[#0b0f19]/90 backdrop-blur-md p-1 rounded-lg border border-white/15 shadow-xl text-xs w-fit">
                 <button
@@ -4422,124 +4524,6 @@ export default function ManualBarReplay({
                 <option value="D1">日线 (D1)</option>
               </select>
 
-              {/* Visual Timeframe Selector Pills (TradingView 经典周期选择药丸) */}
-              <div className="flex items-center space-x-0.5 bg-gray-100 dark:bg-[#070a13] p-0.5 rounded-lg border border-gray-200 dark:border-white/10">
-                {[
-                  { tf: 'M1', label: '1分' },
-                  { tf: 'M5', label: '5分' },
-                  { tf: 'M15', label: '15分' },
-                  { tf: 'M30', label: '30分' },
-                  { tf: 'H1', label: '1时' },
-                  { tf: 'H4', label: '4时' },
-                  { tf: 'D1', label: '日' },
-                ].map(({ tf, label }) => (
-                  <button
-                    key={tf}
-                    type="button"
-                    onClick={() => {
-                      setTimeframe(tf);
-                      handleWindowTimeframeChange(0, tf);
-                    }}
-                    className={`px-1.5 py-0.5 rounded text-[11px] font-semibold transition ${
-                      timeframe === tf
-                        ? 'bg-purple-600 text-white shadow-purple-500/20 shadow-xs'
-                        : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200 dark:text-gray-400 dark:hover:text-white dark:hover:bg-white/5'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-
-              {/* Indicators Menu Button */}
-              <div className="relative">
-                {(() => {
-                  const activeIndicatorCount = [showMa20, showMa50, showMa200, showEma9, showBollinger, showVolume, showRsi].filter(Boolean).length;
-                  return (
-                    <button
-                      type="button"
-                      onClick={() => setShowIndicatorMenu(!showIndicatorMenu)}
-                      className={`px-2 py-1 rounded-lg text-xs font-semibold flex items-center space-x-1 transition ${
-                        activeIndicatorCount > 0
-                          ? 'bg-purple-600/15 text-purple-600 dark:text-purple-400 border border-purple-500/40'
-                          : 'bg-white dark:bg-[#0b0f19] hover:bg-gray-100 dark:hover:bg-white/5 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-white/10'
-                      }`}
-                      title="技术指标配置：MA移动均线、EMA、布林带、成交量柱、RSI等"
-                    >
-                      <Activity className={`w-3.5 h-3.5 ${activeIndicatorCount > 0 ? 'text-purple-600 dark:text-purple-400' : 'text-gray-500 dark:text-gray-400'}`} />
-                      <span>指标</span>
-                      {activeIndicatorCount > 0 && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-purple-600 text-white font-mono">
-                          {activeIndicatorCount}
-                        </span>
-                      )}
-                      <ChevronDown className="w-3 h-3 text-gray-400" />
-                    </button>
-                  );
-                })()}
-
-                {showIndicatorMenu && (
-                  <>
-                    <div className="fixed inset-0 z-40" onClick={() => setShowIndicatorMenu(false)} />
-                    <div className="absolute left-0 mt-1 w-56 bg-white dark:bg-[#0f1422] rounded-xl shadow-2xl border border-gray-200 dark:border-white/10 p-2.5 z-50 text-xs space-y-1.5 text-gray-800 dark:text-gray-200">
-                    <div className="font-semibold text-gray-500 dark:text-gray-400 text-[10px] uppercase px-1 pb-1 border-b border-gray-200 dark:border-white/10">
-                      技术指标叠加 (TradingView Indicators)
-                    </div>
-                    <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
-                      <span className="flex items-center space-x-1.5">
-                        <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
-                        <span>MA(20) 均线</span>
-                      </span>
-                      <input type="checkbox" checked={showMa20} onChange={(e) => setShowMa20(e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
-                    </label>
-                    <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
-                      <span className="flex items-center space-x-1.5">
-                        <span className="w-2.5 h-2.5 rounded-full bg-cyan-500" />
-                        <span>MA(50) 均线</span>
-                      </span>
-                      <input type="checkbox" checked={showMa50} onChange={(e) => setShowMa50(e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
-                    </label>
-                    <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
-                      <span className="flex items-center space-x-1.5">
-                        <span className="w-2.5 h-2.5 rounded-full bg-purple-500" />
-                        <span>MA(200) 牛熊线</span>
-                      </span>
-                      <input type="checkbox" checked={showMa200} onChange={(e) => setShowMa200(e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
-                    </label>
-                    <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
-                      <span className="flex items-center space-x-1.5">
-                        <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
-                        <span>EMA(9) 快速均线</span>
-                      </span>
-                      <input type="checkbox" checked={showEma9} onChange={(e) => setShowEma9(e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
-                    </label>
-                    <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
-                      <span className="flex items-center space-x-1.5">
-                        <span className="w-2.5 h-2.5 rounded-full bg-sky-500" />
-                        <span>布林带 Bollinger Bands</span>
-                      </span>
-                      <input type="checkbox" checked={showBollinger} onChange={(e) => setShowBollinger(e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
-                    </label>
-                    <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
-                      <span className="flex items-center space-x-1.5">
-                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
-                        <span>成交量柱 (Volume)</span>
-                      </span>
-                      <input type="checkbox" checked={showVolume} onChange={(e) => setShowVolume(e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
-                    </label>
-                    <label className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer">
-                      <span className="flex items-center space-x-1.5">
-                        <span className="w-2.5 h-2.5 rounded-full bg-purple-600" />
-                        <span>RSI(14) 强弱指标</span>
-                      </span>
-                      <input type="checkbox" checked={showRsi} onChange={(e) => setShowRsi(e.target.checked)} className="rounded text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#070a13] border-gray-300 dark:border-white/10" />
-                    </label>
-                  </div>
-                </>
-              )}
-              </div>
-
               {/* Prominent TradingView [<< 回放] Toggle Button */}
               <button
                 type="button"
@@ -4825,11 +4809,6 @@ export default function ManualBarReplay({
                 <option value={500}>2.0x 快速</option>
                 <option value={200}>5.0x 极速</option>
               </select>
-
-              {/* Timeframe Pill */}
-              <span className="px-2 py-0.5 rounded-lg bg-gray-100 dark:bg-[#070a13] text-[11px] font-bold text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-white/10 shrink-0">
-                {windowTimeframes[0] || timeframe}
-              </span>
 
               {/* Progress Badge */}
               <div className="text-[11px] font-mono text-gray-600 dark:text-gray-300 flex items-center space-x-1.5 px-1 whitespace-nowrap shrink-0">
