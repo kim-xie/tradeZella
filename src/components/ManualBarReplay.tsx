@@ -971,7 +971,12 @@ export default function ManualBarReplay({
   const activeWindowIndexRef = useRef<number>(0);
   activeWindowIndexRef.current = activeWindowIndex;
   const [windowTimeframes, setWindowTimeframes] = useState<string[]>(['M5', 'M15', 'H1', 'H4']);
+  const windowTimeframesRef = useRef<string[]>(['M5', 'M15', 'H1', 'H4']);
+  windowTimeframesRef.current = windowTimeframes;
   const [windowCandles, setWindowCandles] = useState<Record<number, CandleItem[]>>({});
+  const symbolRef = useRef<string>(symbol);
+  symbolRef.current = symbol;
+  const loadedWindowKeyRef = useRef<Record<number, string>>({});
   const [syncHoverTime, setSyncHoverTime] = useState<string | null>(null);
 
   // References for up to 4 canvas windows
@@ -1021,45 +1026,71 @@ export default function ManualBarReplay({
 
   // Load candle data
   const loadCandleData = useCallback(async () => {
+    const requestSymbol = symbol;
     try {
       setLoading(true);
       setIsPlaying(false);
       setPosition(null);
       setReplayTrades([]);
       const data = await fetchCandles({
-        symbol,
+        symbol: requestSymbol,
         timeframe,
         count: 400,
       });
 
+      if (symbolRef.current !== requestSymbol) return;
+
       if (data.candles && data.candles.length > 50) {
         setAllCandles(data.candles);
         const firstPrice = data.candles[0]?.close || 0;
-        const defaultContractSize = (firstPrice > 100 || symbol.includes('纳斯达克') || symbol.includes('BTC') || symbol.includes('US100') || symbol.includes('XAU')) ? 1.0 : 100000.0;
+        const defaultContractSize = (firstPrice > 100 || requestSymbol.includes('纳斯达克') || requestSymbol.includes('BTC') || requestSymbol.includes('US100') || requestSymbol.includes('XAU')) ? 1.0 : 100000.0;
         setContractSize(data.contractSize || defaultContractSize);
         setCurrentIndex(50); // Cut off past 50 bars
       } else {
-        const fallback = generateClientFallbackCandles(symbol, timeframe, 400);
+        const fallback = generateClientFallbackCandles(requestSymbol, timeframe, 400);
         setAllCandles(fallback);
         const firstPrice = fallback[0]?.close || 0;
-        setContractSize(firstPrice > 100 || symbol.includes('JPY') || symbol.includes('XAU') || symbol.includes('BTC') || symbol.includes('纳斯达克') || symbol.includes('US100') ? 1.0 : 100000);
+        setContractSize(firstPrice > 100 || requestSymbol.includes('JPY') || requestSymbol.includes('XAU') || requestSymbol.includes('BTC') || requestSymbol.includes('纳斯达克') || requestSymbol.includes('US100') ? 1.0 : 100000);
         setCurrentIndex(50);
       }
     } catch (err: any) {
+      if (symbolRef.current !== requestSymbol) return;
       console.warn('获取行情接口失败，自动启用前端高保真本地仿真行情备用引擎:', err);
-      const fallback = generateClientFallbackCandles(symbol, timeframe, 400);
+      const fallback = generateClientFallbackCandles(requestSymbol, timeframe, 400);
       setAllCandles(fallback);
       const firstPrice = fallback[0]?.close || 0;
-      setContractSize(firstPrice > 100 || symbol.includes('JPY') || symbol.includes('XAU') || symbol.includes('BTC') || symbol.includes('纳斯达克') || symbol.includes('US100') ? 1.0 : 100000);
+      setContractSize(firstPrice > 100 || requestSymbol.includes('JPY') || requestSymbol.includes('XAU') || requestSymbol.includes('BTC') || requestSymbol.includes('纳斯达克') || requestSymbol.includes('US100') ? 1.0 : 100000);
       setCurrentIndex(50);
     } finally {
-      setLoading(false);
+      if (symbolRef.current === requestSymbol) {
+        setLoading(false);
+      }
     }
   }, [symbol, timeframe]);
 
   useEffect(() => {
     loadCandleData();
   }, [loadCandleData]);
+
+  // Reset secondary window candle cache & symbol-specific price anchors whenever symbol changes
+  useEffect(() => {
+    loadedWindowKeyRef.current = {};
+    setWindowCandles({});
+    setSecondaryRulers({});
+    setPlannedEntryPrice(null);
+    setRulerStartBarTime(null);
+    setRulerAnchorOffset(null);
+    userCustomizedSlTp.current = false;
+    setSelectedDrawing(null);
+
+    // Re-enable right price scale autoScale on all active charts for the new symbol's price range
+    tvCharts.current.forEach((chart) => {
+      if (!chart) return;
+      try {
+        chart.priceScale('right').applyOptions({ autoScale: true });
+      } catch {}
+    });
+  }, [symbol]);
 
   // Keep windowTimeframes[0] in sync with primary timeframe
   useEffect(() => {
@@ -1071,33 +1102,58 @@ export default function ManualBarReplay({
     });
   }, [timeframe]);
 
-  // Fetch secondary window candles when multi-window is enabled
+  // Fetch secondary window candles when multi-window is enabled or symbol/timeframe changes
   const loadWindowCandles = useCallback(async (winIdx: number, tf: string) => {
     if (winIdx === 0) return;
+    const requestSymbol = symbol;
+    const reqKey = `${requestSymbol}::${tf}`;
+    loadedWindowKeyRef.current[winIdx] = reqKey;
+
     try {
       const data = await fetchCandles({
-        symbol,
+        symbol: requestSymbol,
         timeframe: tf,
         count: 400,
       });
+      if (symbolRef.current !== requestSymbol || windowTimeframesRef.current[winIdx] !== tf) {
+        return;
+      }
       if (data.candles && data.candles.length > 0) {
         setWindowCandles(prev => ({
           ...prev,
           [winIdx]: data.candles,
         }));
+      } else {
+        setWindowCandles(prev => {
+          if (!(winIdx in prev)) return prev;
+          const next = { ...prev };
+          delete next[winIdx];
+          return next;
+        });
       }
     } catch {
-      // aggregateCandles automatically provides aggregated fallback bars
+      if (symbolRef.current !== requestSymbol || windowTimeframesRef.current[winIdx] !== tf) {
+        return;
+      }
+      // Clear stale cache so aggregateCandles provides aggregated fallback bars for the current symbol
+      setWindowCandles(prev => {
+        if (!(winIdx in prev)) return prev;
+        const next = { ...prev };
+        delete next[winIdx];
+        return next;
+      });
     }
   }, [symbol]);
 
   useEffect(() => {
     for (let i = 1; i < windowCount; i++) {
-      if (!windowCandles[i] || windowCandles[i].length === 0) {
-        loadWindowCandles(i, windowTimeframes[i]);
+      const tf = windowTimeframes[i];
+      const desiredKey = `${symbol}::${tf}`;
+      if (loadedWindowKeyRef.current[i] !== desiredKey) {
+        loadWindowCandles(i, tf);
       }
     }
-  }, [windowCount, windowTimeframes, loadWindowCandles, windowCandles]);
+  }, [symbol, windowCount, windowTimeframes, loadWindowCandles]);
 
   const handleWindowTimeframeChange = (winIdx: number, newTf: string) => {
     setWindowTimeframes(prev => {
@@ -1108,6 +1164,13 @@ export default function ManualBarReplay({
     if (winIdx === 0) {
       setTimeframe(newTf);
     } else {
+      delete loadedWindowKeyRef.current[winIdx];
+      setWindowCandles(prev => {
+        if (!(winIdx in prev)) return prev;
+        const next = { ...prev };
+        delete next[winIdx];
+        return next;
+      });
       loadWindowCandles(winIdx, newTf);
     }
   };
@@ -4495,7 +4558,13 @@ export default function ManualBarReplay({
               {/* Reload Button */}
               <button
                 type="button"
-                onClick={loadCandleData}
+                onClick={() => {
+                  loadedWindowKeyRef.current = {};
+                  loadCandleData();
+                  for (let i = 1; i < windowCount; i++) {
+                    loadWindowCandles(i, windowTimeframes[i]);
+                  }
+                }}
                 disabled={loading}
                 className="p-1 text-xs bg-white dark:bg-[#0b0f19] hover:bg-gray-100 dark:hover:bg-white/5 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-white/10 rounded-lg transition"
                 title="重新加载数据"
