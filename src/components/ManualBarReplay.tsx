@@ -1217,34 +1217,124 @@ export default function ManualBarReplay({
     return aggregateCandles(allCandles, windowTimeframes[winIdx], timeframe);
   }, [allCandles, windowCandles, windowTimeframes, timeframe]);
 
-  // Get linked visible slice for window i (synchronized to currentMasterTimestamp)
+  // Get linked visible slice for window i (real-time intra-bar replay linkage without future leak)
   const getWindowVisibleSlice = useCallback((winIdx: number): CandleItem[] => {
     if (winIdx === 0) return visibleCandles;
     const winAll = getWindowCandles(winIdx);
     if (!winAll || winAll.length === 0) return [];
     if (!currentCandle) return winAll.slice(0, Math.min(50, winAll.length));
 
-    const masterTs = currentCandle.timestamp || parseTimestamp(currentCandle.time);
-    if (masterTs > 0) {
-      let endIdx = winAll.findIndex(c => {
-        const ts = c.timestamp || parseTimestamp(c.time);
-        return ts > masterTs;
-      });
-      if (endIdx === -1) endIdx = winAll.length;
-      if (endIdx >= 5) {
-        return winAll.slice(0, endIdx);
-      }
-      // If masterTs precedes the secondary timeframe's available history window (e.g. master H1 vs secondary M15),
-      // avoid collapsing the secondary chart to 1 stretched candle by showing a proportional history window.
-      const ratio = (currentIndex + 1) / Math.max(1, allCandles.length);
-      const targetCount = Math.max(20, Math.round(ratio * winAll.length));
-      return winAll.slice(0, Math.min(winAll.length, targetCount));
-    } else {
+    const tfSecondsMap: Record<string, number> = {
+      M1: 60, '1M': 60,
+      M5: 300, '5M': 300,
+      M15: 900, '15M': 900,
+      M30: 1800, '30M': 1800,
+      H1: 3600, '1H': 3600,
+      H4: 14400, '4H': 14400,
+      D1: 86400, '1D': 86400,
+    };
+
+    const masterTfSec = tfSecondsMap[(timeframe || 'M5').toUpperCase()] || 300;
+    const targetTf = windowTimeframes[winIdx] || timeframe;
+    const targetTfSec = tfSecondsMap[targetTf.toUpperCase()] || masterTfSec;
+
+    const masterSec = parseCandleTimeToSeconds(currentCandle.time, currentCandle.timestamp);
+    if (masterSec <= 0) {
       const ratio = (currentIndex + 1) / Math.max(1, allCandles.length);
       const targetCount = Math.max(1, Math.round(ratio * winAll.length));
       return winAll.slice(0, targetCount);
     }
-  }, [getWindowCandles, visibleCandles, currentCandle, currentIndex, allCandles.length]);
+
+    // Case 1: Secondary window is a HIGHER timeframe (e.g. Master M5 -> Secondary M15/M30/H1/H4/D1)
+    // Synthesize the currently-forming higher-TF candle live from visibleCandles up to masterSec so it animates
+    // bar-by-bar during replay and never leaks future OHLC!
+    if (targetTfSec > masterTfSec) {
+      let formingBarInWinAll: CandleItem | null = null;
+      let formingStartSec = Math.floor(masterSec / targetTfSec) * targetTfSec;
+      const completedBars: CandleItem[] = [];
+
+      for (let i = 0; i < winAll.length; i++) {
+        const c = winAll[i];
+        const cSec = parseCandleTimeToSeconds(c.time, c.timestamp, i);
+        if (cSec + targetTfSec <= masterSec) {
+          // Fully completed bar strictly before the current forming bucket
+          completedBars.push(c);
+        } else if (cSec <= masterSec && masterSec < cSec + targetTfSec) {
+          // Current in-progress bar in winAll — align bucket start to its exact broker timestamp
+          formingBarInWinAll = c;
+          formingStartSec = cSec;
+          break;
+        } else {
+          // Strictly future bar — stop
+          break;
+        }
+      }
+
+      // Gather all visible master candles belonging to the currently-forming higher-TF bucket
+      const bucketMasterBars: CandleItem[] = [];
+      for (let j = visibleCandles.length - 1; j >= 0; j--) {
+        const mc = visibleCandles[j];
+        const mcSec = parseCandleTimeToSeconds(mc.time, mc.timestamp, j);
+        if (mcSec < formingStartSec) break;
+        if (mcSec <= masterSec) {
+          bucketMasterBars.push(mc);
+        }
+      }
+      bucketMasterBars.reverse();
+
+      if (bucketMasterBars.length > 0) {
+        const firstMcSec = parseCandleTimeToSeconds(bucketMasterBars[0].time, bucketMasterBars[0].timestamp);
+        const partialStart = firstMcSec > formingStartSec + masterTfSec;
+        const openPrice =
+          partialStart && formingBarInWinAll ? formingBarInWinAll.open : bucketMasterBars[0].open;
+        let highPrice = openPrice;
+        let lowPrice = openPrice;
+        let volSum = 0;
+        for (const b of bucketMasterBars) {
+          if (b.high > highPrice) highPrice = b.high;
+          if (b.low < lowPrice) lowPrice = b.low;
+          volSum += b.volume || 0;
+        }
+        const closePrice = bucketMasterBars[bucketMasterBars.length - 1].close;
+
+        const liveFormingBar: CandleItem = {
+          time: formingBarInWinAll ? formingBarInWinAll.time : bucketMasterBars[0].time,
+          timestamp: formingBarInWinAll ? formingBarInWinAll.timestamp : formingStartSec,
+          open: openPrice,
+          high: highPrice,
+          low: lowPrice,
+          close: closePrice,
+          volume: volSum,
+        };
+
+        return [...completedBars, liveFormingBar];
+      }
+
+      if (completedBars.length >= 5) {
+        return completedBars;
+      }
+      const ratio = (currentIndex + 1) / Math.max(1, allCandles.length);
+      const targetCount = Math.max(20, Math.round(ratio * winAll.length));
+      return winAll.slice(0, Math.min(winAll.length, targetCount));
+    }
+
+    // Case 2: Secondary window is SAME or LOWER timeframe (e.g. Master H1 -> Secondary M15/M5)
+    // Include all sub-bars inside the current master candle's time range [..., masterSec + masterTfSec)
+    const cutoffSec = targetTfSec < masterTfSec ? masterSec + masterTfSec : masterSec + 1;
+    let endIdx = winAll.findIndex((c, i) => {
+      const cSec = parseCandleTimeToSeconds(c.time, c.timestamp, i);
+      return cSec >= cutoffSec;
+    });
+    if (endIdx === -1) endIdx = winAll.length;
+    if (endIdx >= 5) {
+      return winAll.slice(0, endIdx);
+    }
+    // If masterSec precedes the secondary timeframe's available history window,
+    // avoid collapsing the secondary chart to 1 stretched candle by showing a proportional history window.
+    const ratio = (currentIndex + 1) / Math.max(1, allCandles.length);
+    const targetCount = Math.max(20, Math.round(ratio * winAll.length));
+    return winAll.slice(0, Math.min(winAll.length, targetCount));
+  }, [getWindowCandles, visibleCandles, currentCandle, currentIndex, allCandles.length, timeframe, windowTimeframes]);
 
   // 1. Initialize TradingView Charts for active windows & keep ResizeObservers attached to ALL active windows
   useEffect(() => {
