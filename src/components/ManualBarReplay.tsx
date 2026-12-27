@@ -589,9 +589,26 @@ export default function ManualBarReplay({
   const userCustomizedSlTp = useRef<boolean>(false);
 
   // TradingView Position Ruler Coordinates
+  interface WindowPositionRuler {
+    direction: 'long' | 'short';
+    entryPrice: number;
+    slPrice: number;
+    tpPrice: number;
+    startBarTime: string | null;
+    anchorOffset: number | null;
+    barSpan: number;
+  }
   const [plannedEntryPrice, setPlannedEntryPrice] = useState<number | null>(null);
   const [rulerStartBarTime, setRulerStartBarTime] = useState<string | null>(null);
-  const [rulerBarSpan, setRulerBarSpan] = useState<number>(25);
+  const [rulerAnchorOffset, setRulerAnchorOffset] = useState<number | null>(null);
+  const [rulerBarSpan, setRulerBarSpan] = useState<number>(18);
+  // Multi-window ruler sync toggle: default false so multi-screen windows can draw independent Long/Short rulers
+  const [syncRulerAcrossWindows, setSyncRulerAcrossWindows] = useState<boolean>(false);
+  const syncRulerAcrossWindowsRef = useRef<boolean>(false);
+  syncRulerAcrossWindowsRef.current = syncRulerAcrossWindows;
+  const [secondaryRulers, setSecondaryRulers] = useState<Record<number, WindowPositionRuler>>({});
+  const secondaryRulersRef = useRef<Record<number, WindowPositionRuler>>({});
+  secondaryRulersRef.current = secondaryRulers;
 
   // Theme support
   const { theme } = useTheme();
@@ -618,18 +635,40 @@ export default function ManualBarReplay({
     logical1?: number;
     logical2?: number;
   }>>([]);
+  const trendLinesRef = useRef(trendLines);
+  trendLinesRef.current = trendLines;
+
   const [rectangles, setRectangles] = useState<ChartRectangle[]>([]);
+  const rectanglesRef = useRef<ChartRectangle[]>([]);
+  rectanglesRef.current = rectangles;
+
+  type SelectedDrawing =
+    | { type: 'horizontal'; id: string }
+    | { type: 'trendline'; id: string }
+    | { type: 'rectangle'; id: string }
+    | { type: 'ruler'; winIdx: number }
+    | null;
+  const [selectedDrawing, setSelectedDrawing] = useState<SelectedDrawing>(null);
+  const selectedDrawingRef = useRef<SelectedDrawing>(null);
+  selectedDrawingRef.current = selectedDrawing;
+
+  const showTvVisualsRef = useRef<boolean>(showTvVisuals);
+  showTvVisualsRef.current = showTvVisuals;
+
   const [isDrawingRect, setIsDrawingRect] = useState<boolean>(false);
   const [rectStart, setRectStart] = useState<{ x: number; y: number; price: number; timeSec?: number; logical?: number } | null>(null);
   const [rectCurrent, setRectCurrent] = useState<{ x: number; y: number; price: number; timeSec?: number; logical?: number } | null>(null);
 
   const [dragTarget, setDragTarget] = useState<{
-    type: 'tp' | 'sl' | 'entry' | 'width' | 'horizontal';
+    type: 'tp' | 'sl' | 'entry' | 'width' | 'left_width' | 'horizontal';
+    winIdx?: number;
     lineId?: string;
     startY: number;
     startX?: number;
     startPrice?: number;
     startSpan?: number;
+    startLogical?: number;
+    startAnchorIdx?: number;
     startSl?: number;
     startTp?: number;
     startEntry?: number;
@@ -656,6 +695,204 @@ export default function ManualBarReplay({
   // Replay Mode Toggle (TradingView 原生回放栏显隐)
   const [isReplayActive, setIsReplayActive] = useState<boolean>(true);
   const [showDrawings, setShowDrawings] = useState<boolean>(true);
+  const showDrawingsRef = useRef<boolean>(true);
+  showDrawingsRef.current = showDrawings;
+
+  const deleteSelectedDrawing = useCallback((target: SelectedDrawing) => {
+    if (!target) return;
+    if (target.type === 'horizontal') {
+      setHorizontalLines(prev => prev.filter(l => l.id !== target.id));
+    } else if (target.type === 'trendline') {
+      setTrendLines(prev => prev.filter(l => l.id !== target.id));
+    } else if (target.type === 'rectangle') {
+      setRectangles(prev => prev.filter(r => r.id !== target.id));
+    } else if (target.type === 'ruler') {
+      if (syncRulerAcrossWindowsRef.current || target.winIdx === 0) {
+        setShowTvVisuals(false);
+        setPlannedEntryPrice(null);
+        setRulerStartBarTime(null);
+        setRulerAnchorOffset(null);
+      } else {
+        setSecondaryRulers((prev) => {
+          const next = { ...prev };
+          delete next[target.winIdx];
+          return next;
+        });
+      }
+    }
+    setSelectedDrawing(null);
+    setHoverHandle(null);
+    setDragTarget(null);
+  }, []);
+
+  const hitTestDrawingAtPoint = useCallback((winIdx: number, mouseX: number, mouseY: number): string | null => {
+    if (!showDrawingsRef.current) return null;
+    const scale = scaleRefs.current[winIdx] || (winIdx === 0 ? scaleRef.current : null);
+    const chart = tvCharts.current[winIdx];
+    const series = tvSeries.current[winIdx];
+
+    const hasRulerOnWindow =
+      syncRulerAcrossWindowsRef.current || winIdx === 0
+        ? showTvVisualsRef.current
+        : Boolean(secondaryRulersRef.current[winIdx]);
+
+    // 1. TradingView position ruler handles & full-border hit areas (highest priority for smooth dragging)
+    if (hasRulerOnWindow && scale?.tvVisuals) {
+      const { tpY, slY, entryY, boxLeft, boxRight, boxCenterX, topY, bottomY, handleWidthY } = scale.tvVisuals;
+      const cx = boxCenterX ?? (boxLeft + boxRight) / 2;
+      const ys = [topY, bottomY, entryY, slY, tpY].filter((v): v is number => typeof v === 'number' && isFinite(v));
+      const minY = ys.length > 0 ? Math.min(...ys) : 0;
+      const maxY = ys.length > 0 ? Math.max(...ys) : 0;
+      const withinBoxX = mouseX >= boxLeft - 6 && mouseX <= boxRight + 6;
+
+      // Entire green TP border or center circle
+      if (tpY !== null && (Math.hypot(mouseX - cx, mouseY - tpY) <= 14 || (withinBoxX && Math.abs(mouseY - tpY) <= 8))) {
+        return 'tp';
+      }
+      // Entire red SL border or center circle
+      if (slY !== null && (Math.hypot(mouseX - cx, mouseY - slY) <= 14 || (withinBoxX && Math.abs(mouseY - slY) <= 8))) {
+        return 'sl';
+      }
+      // Entire purple Entry line or center circle
+      if (entryY !== null && (Math.hypot(mouseX - cx, mouseY - entryY) <= 14 || (withinBoxX && Math.abs(mouseY - entryY) <= 8))) {
+        return 'entry';
+      }
+      // Right edge resize handle (anywhere along right edge)
+      const wy = handleWidthY ?? (ys.length >= 2 ? (minY + maxY) / 2 : entryY);
+      if (
+        (wy !== null && wy !== undefined && Math.hypot(mouseX - boxRight, mouseY - wy) <= 14) ||
+        (Math.abs(mouseX - boxRight) <= 8 && mouseY >= minY - 4 && mouseY <= maxY + 4)
+      ) {
+        return 'width';
+      }
+      // Left edge resize handle (anywhere along left edge)
+      if (
+        (wy !== null && wy !== undefined && Math.hypot(mouseX - boxLeft, mouseY - wy) <= 14) ||
+        (Math.abs(mouseX - boxLeft) <= 8 && mouseY >= minY - 4 && mouseY <= maxY + 4)
+      ) {
+        return 'left_width';
+      }
+    }
+
+    // 2. Horizontal lines
+    for (const hl of horizontalLinesRef.current) {
+      let ly: number | null = null;
+      if (series) {
+        try {
+          ly = series.priceToCoordinate(hl.price);
+        } catch {}
+      }
+      if ((ly === null || !isFinite(ly)) && scale) {
+        ly = scale.priceToY(hl.price);
+      }
+      if (ly !== null && isFinite(ly) && Math.abs(mouseY - ly) <= 10) {
+        return 'h_' + hl.id;
+      }
+    }
+
+    // 3. Trendlines (point-to-segment distance)
+    const pointToSegDist = (px: number, py: number, x1: number, y1: number, x2: number, y2: number) => {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const lenSq = dx * dx + dy * dy;
+      if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+      const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+      return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    };
+
+    for (let i = trendLinesRef.current.length - 1; winIdx === activeWindowIndexRef.current && i >= 0; i--) {
+      const tl = trendLinesRef.current[i];
+      let x1 = tl.x1;
+      let y1 = tl.y1;
+      let x2 = tl.x2;
+      let y2 = tl.y2;
+      if (series) {
+        try {
+          const c1 = series.priceToCoordinate(tl.price1);
+          const c2 = series.priceToCoordinate(tl.price2);
+          if (c1 !== null && isFinite(c1)) y1 = c1;
+          if (c2 !== null && isFinite(c2)) y2 = c2;
+        } catch {}
+      }
+      if (chart) {
+        try {
+          const ts = chart.timeScale();
+          let cx1: number | null = null;
+          let cx2: number | null = null;
+          if (tl.timeSec1 !== undefined) cx1 = ts.timeToCoordinate(tl.timeSec1 as any);
+          if (cx1 === null && tl.logical1 !== undefined) cx1 = ts.logicalToCoordinate(tl.logical1 as any);
+          if (tl.timeSec2 !== undefined) cx2 = ts.timeToCoordinate(tl.timeSec2 as any);
+          if (cx2 === null && tl.logical2 !== undefined) cx2 = ts.logicalToCoordinate(tl.logical2 as any);
+          if (cx1 !== null && isFinite(cx1)) x1 = cx1;
+          if (cx2 !== null && isFinite(cx2)) x2 = cx2;
+        } catch {}
+      }
+      if (pointToSegDist(mouseX, mouseY, x1, y1, x2, y2) <= 10) {
+        return 'tl_' + tl.id;
+      }
+    }
+
+    // 4. Rectangles
+    for (let i = rectanglesRef.current.length - 1; i >= 0; i--) {
+      const r = rectanglesRef.current[i];
+      let topY: number | null = null;
+      let bottomY: number | null = null;
+      if (series) {
+        try {
+          topY = series.priceToCoordinate(r.price1);
+          bottomY = series.priceToCoordinate(r.price2);
+        } catch {}
+      }
+      if ((topY === null || !isFinite(topY)) && scale) topY = scale.priceToY(r.price1);
+      if ((bottomY === null || !isFinite(bottomY)) && scale) bottomY = scale.priceToY(r.price2);
+      if (topY === null || bottomY === null) continue;
+
+      let rx1 = r.x1;
+      let rx2 = r.x2;
+      if (chart) {
+        try {
+          const ts = chart.timeScale();
+          let c1: number | null = null;
+          let c2: number | null = null;
+          if (r.timeSec1 !== undefined) c1 = ts.timeToCoordinate(r.timeSec1 as any);
+          if (c1 === null && r.logical1 !== undefined) c1 = ts.logicalToCoordinate(r.logical1 as any);
+          if (r.timeSec2 !== undefined) c2 = ts.timeToCoordinate(r.timeSec2 as any);
+          if (c2 === null && r.logical2 !== undefined) c2 = ts.logicalToCoordinate(r.logical2 as any);
+          if (c1 !== null && isFinite(c1)) rx1 = c1;
+          if (c2 !== null && isFinite(c2)) rx2 = c2;
+        } catch {}
+      }
+
+      const rectX = Math.min(rx1, rx2);
+      const rectY = Math.min(topY, bottomY);
+      const rectW = Math.max(10, Math.abs(rx2 - rx1));
+      const rectH = Math.max(2, Math.abs(topY - bottomY));
+
+      if (
+        mouseX >= rectX - 6 &&
+        mouseX <= rectX + rectW + 6 &&
+        mouseY >= rectY - 6 &&
+        mouseY <= rectY + rectH + 6
+      ) {
+        return 'rect_' + r.id;
+      }
+    }
+
+    // 5. TradingView position ruler body (click anywhere on the box to select/delete)
+    if (hasRulerOnWindow && scale?.tvVisuals) {
+      const { boxLeft, boxRight, topY, bottomY, entryY, slY, tpY } = scale.tvVisuals;
+      const ys = [topY, bottomY, entryY, slY, tpY].filter((v): v is number => typeof v === 'number' && isFinite(v));
+      if (ys.length >= 2) {
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        if (mouseX >= boxLeft - 4 && mouseX <= boxRight + 4 && mouseY >= minY - 4 && mouseY <= maxY + 4) {
+          return 'ruler_body';
+        }
+      }
+    }
+
+    return null;
+  }, []);
 
   // TradingView Style Random Replay (随机K线盲测训练)
   const handleRandomReplay = () => {
@@ -668,6 +905,7 @@ export default function ManualBarReplay({
     setIsPlaying(false);
     setPlannedEntryPrice(null);
     setRulerStartBarTime(null);
+    setRulerAnchorOffset(null);
     setSaveSuccessMsg(`已随机切入历史行情 (第 ${randomIdx + 1} 根 K 线)，盲测训练开始！`);
     setTimeout(() => setSaveSuccessMsg(null), 3500);
   };
@@ -730,6 +968,8 @@ export default function ManualBarReplay({
   // Multi-Timeframe Linked Windows State (最多4个周期窗口联动)
   const [windowCount, setWindowCount] = useState<number>(1); // 1, 2, 3, 4
   const [activeWindowIndex, setActiveWindowIndex] = useState<number>(0);
+  const activeWindowIndexRef = useRef<number>(0);
+  activeWindowIndexRef.current = activeWindowIndex;
   const [windowTimeframes, setWindowTimeframes] = useState<string[]>(['M5', 'M15', 'H1', 'H4']);
   const [windowCandles, setWindowCandles] = useState<Record<number, CandleItem[]>>({});
   const [syncHoverTime, setSyncHoverTime] = useState<string | null>(null);
@@ -937,87 +1177,134 @@ export default function ManualBarReplay({
     return calculateRSI(visibleCandles, 14);
   }, [visibleCandles, showRsi]);
 
-  // 1. Initialize TradingView Charts for active windows
+  // 1. Initialize TradingView Charts for active windows & keep ResizeObservers attached to ALL active windows
   useEffect(() => {
     const resizeObservers: ResizeObserver[] = [];
     const containerCleanups: (() => void)[] = [];
+    const rafIds: number[] = [];
+
+    const syncChartSize = (chart: IChartApi, container: HTMLDivElement) => {
+      const rect = container.getBoundingClientRect();
+      const width = Math.floor(rect.width || container.clientWidth);
+      const height = Math.floor(rect.height || container.clientHeight);
+      if (width > 0 && height > 0) {
+        try {
+          if (typeof (chart as any).resize === 'function') {
+            (chart as any).resize(width, height);
+          } else {
+            chart.applyOptions({ width, height });
+          }
+          setTvViewportTick(t => (t + 1) % 100000);
+        } catch {}
+      }
+    };
 
     for (let winIdx = 0; winIdx < windowCount; winIdx++) {
       const container = tvContainers.current[winIdx];
       if (!container) continue;
 
-      if (tvCharts.current[winIdx]) continue;
-
       try {
-        const chart = createChart(container, {
-          width: container.clientWidth || 600,
-          height: container.clientHeight || 450,
-          layout: {
-            background: { type: ColorType.Solid, color: isDark ? '#0b0f19' : '#ffffff' },
-            textColor: isDark ? '#94a3b8' : '#475569',
-            fontSize: 11,
-            fontFamily: 'JetBrains Mono, monospace, sans-serif',
-          },
-          grid: {
-            vertLines: { color: isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.06)' },
-            horzLines: { color: isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.06)' },
-          },
-          crosshair: {
-            vertLine: {
-              color: isDark ? '#a855f7' : '#9333ea',
-              width: 1,
-              style: LineStyle.Dashed,
+        if (!tvCharts.current[winIdx]) {
+          const chart = createChart(container, {
+            width: container.clientWidth || 600,
+            height: container.clientHeight || 450,
+            layout: {
+              background: { type: ColorType.Solid, color: isDark ? '#0b0f19' : '#ffffff' },
+              textColor: isDark ? '#94a3b8' : '#475569',
+              fontSize: 11,
+              fontFamily: 'JetBrains Mono, monospace, sans-serif',
             },
-            horzLine: {
-              color: isDark ? '#a855f7' : '#9333ea',
-              width: 1,
-              style: LineStyle.Dashed,
+            grid: {
+              vertLines: { color: isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.06)' },
+              horzLines: { color: isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.06)' },
             },
-          },
-          timeScale: {
-            borderColor: isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.12)',
-            timeVisible: true,
-            secondsVisible: false,
-            rightOffset: 35,
-            barSpacing: 8,
-            minBarSpacing: 0.5,
-            fixLeftEdge: false,
-            fixRightEdge: false,
-          },
-          rightPriceScale: {
-            borderColor: isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.12)',
-            scaleMargins: {
-              top: 0.12,
-              bottom: 0.12,
+            crosshair: {
+              vertLine: {
+                color: isDark ? '#a855f7' : '#9333ea',
+                width: 1,
+                style: LineStyle.Dashed,
+              },
+              horzLine: {
+                color: isDark ? '#a855f7' : '#9333ea',
+                width: 1,
+                style: LineStyle.Dashed,
+              },
             },
-          },
-        });
-
-        const series = chart.addSeries(CandlestickSeries, {
-          upColor: '#10B981',
-          downColor: '#EF4444',
-          borderVisible: false,
-          wickUpColor: '#10B981',
-          wickDownColor: '#EF4444',
-        });
-
-        tvCharts.current[winIdx] = chart;
-        tvSeries.current[winIdx] = series;
-        tvMarkers.current[winIdx] = createSeriesMarkers(series, []);
-
-        // Listen for visible logical range and visible time range changes to sync overlay canvas drawings
-        try {
-          chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
-            setTvViewportTick(t => (t + 1) % 100000);
+            timeScale: {
+              borderColor: isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.12)',
+              timeVisible: true,
+              secondsVisible: false,
+              rightOffset: 35,
+              barSpacing: 8,
+              minBarSpacing: 0.5,
+              fixLeftEdge: false,
+              fixRightEdge: false,
+            },
+            rightPriceScale: {
+              borderColor: isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.12)',
+              scaleMargins: {
+                top: 0.12,
+                bottom: 0.12,
+              },
+            },
           });
-          chart.timeScale().subscribeVisibleTimeRangeChange(() => {
-            setTvViewportTick(t => (t + 1) % 100000);
+
+          const series = chart.addSeries(CandlestickSeries, {
+            upColor: '#10B981',
+            downColor: '#EF4444',
+            borderVisible: false,
+            wickUpColor: '#10B981',
+            wickDownColor: '#EF4444',
           });
-        } catch {}
+
+          tvCharts.current[winIdx] = chart;
+          tvSeries.current[winIdx] = series;
+          tvMarkers.current[winIdx] = createSeriesMarkers(series, []);
+
+          // Listen for visible logical range and visible time range changes to sync overlay canvas drawings
+          try {
+            chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+              setTvViewportTick(t => (t + 1) % 100000);
+            });
+            chart.timeScale().subscribeVisibleTimeRangeChange(() => {
+              setTvViewportTick(t => (t + 1) % 100000);
+            });
+          } catch {}
+
+          chart.subscribeCrosshairMove((param) => {
+            if (winIdx === 0 && param.time && param.seriesData.has(series)) {
+              const data = param.seriesData.get(series) as any;
+              if (data && typeof data.open === 'number') {
+                const change = data.close - data.open;
+                const changePercent = data.open > 0 ? (change / data.open) * 100 : 0;
+                setHoveredCandle({
+                  open: data.open,
+                  high: data.high,
+                  low: data.low,
+                  close: data.close,
+                  change,
+                  changePercent,
+                });
+              }
+            }
+
+            // Check if hovering near any drawing or position ruler handle/body
+            if (param.point) {
+              const foundHover = hitTestDrawingAtPoint(winIdx, param.point.x, param.point.y);
+              setHoverHandle(foundHover);
+            }
+          });
+        }
+
+        const activeChart = tvCharts.current[winIdx];
+        if (!activeChart) continue;
 
         let isPointerDownOnContainer = false;
         const handleContainerPointerDown = () => {
           isPointerDownOnContainer = true;
+          if (!hoverHandleRef.current && selectedDrawingRef.current) {
+            setSelectedDrawing(null);
+          }
         };
         const handleContainerPointerUp = () => {
           if (isPointerDownOnContainer) {
@@ -1046,74 +1333,31 @@ export default function ManualBarReplay({
           container.removeEventListener('wheel', handleContainerWheel);
         });
 
-        chart.subscribeCrosshairMove((param) => {
-          if (winIdx === 0 && param.time && param.seriesData.has(series)) {
-            const data = param.seriesData.get(series) as any;
-            if (data && typeof data.open === 'number') {
-              const change = data.close - data.open;
-              const changePercent = data.open > 0 ? (change / data.open) * 100 : 0;
-              setHoveredCandle({
-                open: data.open,
-                high: data.high,
-                low: data.low,
-                close: data.close,
-                change,
-                changePercent,
-              });
-            }
-          }
-
-          // Check if hovering near existing horizontal lines or position box handles
-          if (param.point) {
-            const { x: mouseX, y: mouseY } = param.point;
-            let foundHover: string | null = null;
-
-            // Check TradingView position ruler handles
-            if (scaleRef.current?.tvVisuals) {
-              const { tpY, slY, entryY, boxLeft, boxRight, boxCenterX, topY, bottomY, handleWidthY } = scaleRef.current.tvVisuals;
-              const cx = boxCenterX ?? (boxLeft + boxRight) / 2;
-
-              if (tpY !== null && Math.hypot(mouseX - cx, mouseY - tpY) <= 12) {
-                foundHover = 'tp';
-              } else if (slY !== null && Math.hypot(mouseX - cx, mouseY - slY) <= 12) {
-                foundHover = 'sl';
-              } else if (entryY !== null && Math.hypot(mouseX - cx, mouseY - entryY) <= 12) {
-                foundHover = 'entry';
-              } else {
-                const wy = handleWidthY ?? (topY !== undefined && bottomY !== undefined ? (topY + bottomY) / 2 : entryY);
-                if (Math.hypot(mouseX - boxRight, mouseY - wy) <= 14) {
-                  foundHover = 'width';
-                }
-              }
-            }
-
-            if (!foundHover) {
-              for (const hl of horizontalLinesRef.current) {
-                try {
-                  const ly = series.priceToCoordinate(hl.price);
-                  if (ly !== null && isFinite(ly) && Math.abs(mouseY - ly) <= 12) {
-                    foundHover = 'h_' + hl.id;
-                    break;
-                  }
-                } catch {}
-              }
-            }
-
-            setHoverHandle(foundHover);
-          }
-        });
-
+        // Always attach ResizeObserver for every active window (including existing window 0 when windowCount changes)
         if (typeof ResizeObserver !== 'undefined') {
           const ro = new ResizeObserver((entries) => {
             if (!entries || entries.length === 0) return;
             const { width, height } = entries[0].contentRect;
-            if (width > 0 && chart) {
-              chart.applyOptions({ width, height: height || undefined });
+            const w = Math.floor(width);
+            const h = Math.floor(height);
+            if (w > 0 && h > 0 && activeChart) {
+              try {
+                if (typeof (activeChart as any).resize === 'function') {
+                  (activeChart as any).resize(w, h);
+                } else {
+                  activeChart.applyOptions({ width: w, height: h });
+                }
+                setTvViewportTick(t => (t + 1) % 100000);
+              } catch {}
             }
           });
           ro.observe(container);
           resizeObservers.push(ro);
         }
+
+        // Immediately sync chart dimensions on next paint after layout switches (1/2/3/4 screens, panels, etc.)
+        const rafId = requestAnimationFrame(() => syncChartSize(activeChart, container));
+        rafIds.push(rafId);
       } catch (err) {
         console.warn('TradingView chart init skipped or mock fallback:', err);
       }
@@ -1132,10 +1376,11 @@ export default function ManualBarReplay({
     }
 
     return () => {
+      rafIds.forEach((id) => cancelAnimationFrame(id));
       resizeObservers.forEach((ro) => ro.disconnect());
       containerCleanups.forEach((fn) => fn());
     };
-  }, [windowCount, isDark]);
+  }, [windowCount, isDark, hitTestDrawingAtPoint]);
 
   // Dynamically update TradingView chart theme colors when theme changes
   useEffect(() => {
@@ -1293,15 +1538,19 @@ export default function ManualBarReplay({
       } else {
         const curSl = parseFloat(slPrice);
         const curTp = parseFloat(tpPrice);
-        const entry = currentCandle.close;
+        // Validate against plannedEntryPrice when the user placed/dragged a ruler on the chart,
+        // so moving the ruler away from currentCandle.close never gets wiped out or snapped back!
+        const entry = plannedEntryPrice !== null ? plannedEntryPrice : currentCandle.close;
         const isInvalidLong = orderDirection === 'long' && (curSl >= entry || curTp <= entry);
         const isInvalidShort = orderDirection === 'short' && (curSl <= entry || curTp >= entry);
         if (isInvalidLong || isInvalidShort) {
-          resetSlTpToDefaults(orderDirection, currentCandle);
+          if (plannedEntryPrice === null) {
+            resetSlTpToDefaults(orderDirection, currentCandle);
+          }
         }
       }
     }
-  }, [currentIndex, orderDirection, position, currentCandle, slPrice, tpPrice, resetSlTpToDefaults]);
+  }, [currentIndex, orderDirection, position, currentCandle, plannedEntryPrice, slPrice, tpPrice, resetSlTpToDefaults]);
 
   // Dynamic Position Sizing & Risk Calculations
   const entryPrice = position ? position.entryPrice : (plannedEntryPrice !== null ? plannedEntryPrice : (currentCandle?.close || 0));
@@ -1419,9 +1668,8 @@ export default function ManualBarReplay({
 
   const handleApplyRR = (rr: number) => {
     setRiskRewardRatio(rr);
-    userCustomizedSlTp.current = false;
-    if (!currentCandle) return;
-    const entry = currentCandle.close;
+    if (!currentCandle && plannedEntryPrice === null) return;
+    const entry = plannedEntryPrice !== null ? plannedEntryPrice : (currentCandle?.close || 0);
     const sl = parseFloat(slPrice);
     if (!isNaN(sl)) {
       const slDist = Math.abs(entry - sl);
@@ -1550,10 +1798,26 @@ export default function ManualBarReplay({
     setCurrentIndex(nextIdx);
   }, [currentIndex, allCandles, position, contractSize, replayTrades.length]);
 
-  // Keyboard shortcut: Space or ArrowRight to step forward
+  // Keyboard shortcuts: Space/ArrowRight to step forward, Delete/Backspace to delete selected drawing, Escape to cancel
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawingRef.current) {
+        e.preventDefault();
+        deleteSelectedDrawing(selectedDrawingRef.current);
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (selectedDrawingRef.current) {
+          setSelectedDrawing(null);
+        }
+        setActiveTool('pointer');
         return;
       }
       if (e.code === 'Space') {
@@ -1566,7 +1830,7 @@ export default function ManualBarReplay({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [stepForward]);
+  }, [stepForward, deleteSelectedDrawing]);
 
   // Auto-play timer
   useEffect(() => {
@@ -1795,12 +2059,9 @@ export default function ManualBarReplay({
     // 2. Tool: Long / Short Position Sizing Tool placement (TradingView风格放置)
     if (activeTool === 'long' || activeTool === 'short') {
       const isLong = activeTool === 'long';
-      setOrderDirection(isLong ? 'long' : 'short');
-      userCustomizedSlTp.current = true;
       const entry = clickedPrice;
-      setPlannedEntryPrice(entry);
 
-      // Determine clicked bar timestamp using TradingView coordinate if available
+      // Determine clicked bar logical index & timestamp (supports both historical bars and future breathing space)
       const winVisible = getWindowVisibleSlice(winIdx);
       const chart = tvCharts.current[winIdx];
       let startBarTime: string | null = null;
@@ -1808,49 +2069,100 @@ export default function ManualBarReplay({
 
       if (chart) {
         const timeScale = chart.timeScale();
-        const t = timeScale.coordinateToTime(mouseX);
         const log = timeScale.coordinateToLogical(mouseX);
-        if (log !== null && typeof log === 'number') {
+        if (log !== null && typeof log === 'number' && isFinite(log)) {
           startLogical = Math.round(log);
         }
+        const t = timeScale.coordinateToTime(mouseX);
         if (t !== null && typeof t === 'number') {
-          const found = winVisible.find(c => {
+          let bestCandle: CandleItem | null = null;
+          let bestDiff = Infinity;
+          for (const c of winVisible) {
             const sec = parseCandleTimeToSeconds(c.time, c.timestamp);
-            return Math.abs(sec - (t as number)) < 60;
-          });
-          if (found) startBarTime = found.time;
+            const diff = Math.abs(sec - t);
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              bestCandle = c;
+            }
+          }
+          if (bestCandle) startBarTime = bestCandle.time;
         }
       }
 
-      if (!startBarTime && winVisible.length > 0) {
-        if (startLogical !== null && startLogical >= 0 && startLogical < winVisible.length) {
-          startBarTime = winVisible[startLogical].time;
-        } else {
-          const displayCount = Math.min(65, winVisible.length);
-          const chartW = scale?.chartW || (rect.width - 74);
-          const paddingLeft = scale?.chartPadding?.left || 12;
-          const barSpacing = chartW / Math.max(1, displayCount);
-          const clickedCol = Math.floor((mouseX - paddingLeft) / Math.max(1, barSpacing));
-          const sliceCandles = winVisible.slice(winVisible.length - displayCount);
-          if (clickedCol >= 0 && clickedCol < sliceCandles.length) {
-            startBarTime = sliceCandles[clickedCol].time;
-          } else if (sliceCandles.length > 0) {
-            startBarTime = sliceCandles[sliceCandles.length - 1].time;
+      let resolvedStartBarTime: string | null = null;
+      let resolvedAnchorOffset: number | null = null;
+
+      if (startLogical !== null && winVisible.length > 0 && startLogical >= winVisible.length) {
+        // Placed in the right future breathing space
+        resolvedStartBarTime = null;
+        resolvedAnchorOffset = startLogical - (winVisible.length - 1);
+      } else {
+        if (!startBarTime && winVisible.length > 0) {
+          if (startLogical !== null && startLogical >= 0 && startLogical < winVisible.length) {
+            startBarTime = winVisible[startLogical].time;
+          } else {
+            const displayCount = Math.min(65, winVisible.length);
+            const chartW = scale?.chartW || (rect.width - 74);
+            const paddingLeft = scale?.chartPadding?.left || 12;
+            const barSpacing = chartW / Math.max(1, displayCount);
+            const clickedCol = Math.floor((mouseX - paddingLeft) / Math.max(1, barSpacing));
+            const sliceCandles = winVisible.slice(winVisible.length - displayCount);
+            if (clickedCol >= 0 && clickedCol < sliceCandles.length) {
+              startBarTime = sliceCandles[clickedCol].time;
+            } else if (sliceCandles.length > 0) {
+              startBarTime = sliceCandles[sliceCandles.length - 1].time;
+            }
           }
         }
+        resolvedStartBarTime = startBarTime;
+        resolvedAnchorOffset = null;
       }
-      setRulerStartBarTime(startBarTime);
 
-      const visibleRange = scale ? (scale.maxPrice - scale.minPrice) : entry * 0.05;
-      const typicalDist = Math.max(visibleRange * 0.08, entry * 0.004);
+      // Calculate viewport-proportional SL/TP so the box always fits comfortably inside the visible chart
+      let viewportRange = scale ? (scale.maxPrice - scale.minPrice) : entry * 0.02;
+      if (series && rect.height > 40) {
+        try {
+          const topPrice = series.coordinateToPrice(rect.height * 0.12);
+          const bottomPrice = series.coordinateToPrice(rect.height * 0.88);
+          if (topPrice !== null && bottomPrice !== null && isFinite(topPrice) && isFinite(bottomPrice)) {
+            const r = Math.abs(topPrice - bottomPrice);
+            if (r > 0) viewportRange = r;
+          }
+        } catch {}
+      }
+
       const rr = (riskRewardRatio && riskRewardRatio > 0) ? riskRewardRatio : 2.0;
+      const totalSpanTarget = viewportRange * 0.36; // Keep TP+SL box ~36% of viewport height
+      const typicalDist = Math.max(totalSpanTarget / (1 + rr), entry * 0.0005);
 
       const newSl = isLong ? entry - typicalDist : entry + typicalDist;
       const newTp = isLong ? entry + typicalDist * rr : entry - typicalDist * rr;
 
-      setSlPrice(formatPriceNumber(newSl, entry));
-      setTpPrice(formatPriceNumber(newTp, entry));
-      setShowTvVisuals(true);
+      if (syncRulerAcrossWindows || winIdx === 0) {
+        setOrderDirection(isLong ? 'long' : 'short');
+        userCustomizedSlTp.current = true;
+        setPlannedEntryPrice(entry);
+        setRulerStartBarTime(resolvedStartBarTime);
+        setRulerAnchorOffset(resolvedAnchorOffset);
+        setSlPrice(formatPriceNumber(newSl, entry));
+        setTpPrice(formatPriceNumber(newTp, entry));
+        setRulerBarSpan((prev) => (prev < 8 || prev > 40 ? 18 : prev));
+        setShowTvVisuals(true);
+      } else {
+        setSecondaryRulers((prev) => ({
+          ...prev,
+          [winIdx]: {
+            direction: isLong ? 'long' : 'short',
+            entryPrice: entry,
+            slPrice: parseFloat(formatPriceNumber(newSl, entry)),
+            tpPrice: parseFloat(formatPriceNumber(newTp, entry)),
+            startBarTime: resolvedStartBarTime,
+            anchorOffset: resolvedAnchorOffset,
+            barSpan: 18,
+          },
+        }));
+      }
+      setSelectedDrawing({ type: 'ruler', winIdx });
       setActiveTool('pointer');
       return;
     }
@@ -1889,74 +2201,114 @@ export default function ManualBarReplay({
       return;
     }
 
-    // 5. Tool: Pointer mode - Check for handles on TP, SL, Entry, Width, or Horizontal Lines
-    if (showTvVisuals && scale?.tvVisuals) {
-      const { tpY, slY, entryY, boxLeft, boxRight, boxCenterX, topY, bottomY, handleWidthY } = scale.tvVisuals;
-      const cx = boxCenterX ?? (boxLeft + boxRight) / 2;
-      const effectiveEntry = plannedEntryPrice !== null ? plannedEntryPrice : (currentCandle?.close || 0);
+    // 5. Tool: Pointer mode - Select / Drag TP, SL, Entry, Width, Left-Width, Horizontal Lines, Trendlines, Rectangles, or Ruler Body
+    const hit = hitTestDrawingAtPoint(winIdx, mouseX, mouseY);
+    const chartForDrag = tvCharts.current[winIdx];
+    const startLogicalCoord = chartForDrag
+      ? (() => {
+          const log = chartForDrag.timeScale().coordinateToLogical(mouseX);
+          return log !== null && typeof log === 'number' && isFinite(log) ? log : undefined;
+        })()
+      : undefined;
+    const currentAnchorIdx: number | undefined = scale?.tvVisuals?.anchorIdx;
+    const isSecondaryRuler = !syncRulerAcrossWindows && winIdx > 0;
+    const activeSecRuler = isSecondaryRuler ? secondaryRulers[winIdx] : undefined;
+    const rulerExistsHere = isSecondaryRuler ? Boolean(activeSecRuler) : showTvVisuals;
 
-      // TP Handle
-      if (tpY !== null && Math.hypot(mouseX - cx, mouseY - tpY) <= 14) {
-        setDragTarget({
-          type: 'tp',
-          startY: mouseY,
-          startPrice: parsedTp,
-          startEntry: effectiveEntry,
-          startSl: parsedSl,
-        });
-        return;
-      }
-      // SL Handle
-      if (slY !== null && Math.hypot(mouseX - cx, mouseY - slY) <= 14) {
-        setDragTarget({
-          type: 'sl',
-          startY: mouseY,
-          startPrice: parsedSl,
-          startEntry: effectiveEntry,
-          startTp: parsedTp,
-        });
-        return;
-      }
-      // Center Entry Handle (moves entire position)
-      if (entryY !== null && Math.hypot(mouseX - cx, mouseY - entryY) <= 14 && !position) {
+    if (hit === 'tp' && rulerExistsHere && scale?.tvVisuals) {
+      const effectiveEntry = activeSecRuler ? activeSecRuler.entryPrice : (plannedEntryPrice !== null ? plannedEntryPrice : (currentCandle?.close || 0));
+      const effectiveTp = activeSecRuler ? activeSecRuler.tpPrice : parsedTp;
+      const effectiveSl = activeSecRuler ? activeSecRuler.slPrice : parsedSl;
+      setSelectedDrawing({ type: 'ruler', winIdx });
+      setDragTarget({
+        type: 'tp',
+        winIdx,
+        startY: mouseY,
+        startPrice: effectiveTp,
+        startEntry: effectiveEntry,
+        startSl: effectiveSl,
+      });
+      return;
+    }
+    if (hit === 'sl' && rulerExistsHere && scale?.tvVisuals) {
+      const effectiveEntry = activeSecRuler ? activeSecRuler.entryPrice : (plannedEntryPrice !== null ? plannedEntryPrice : (currentCandle?.close || 0));
+      const effectiveSl = activeSecRuler ? activeSecRuler.slPrice : parsedSl;
+      const effectiveTp = activeSecRuler ? activeSecRuler.tpPrice : parsedTp;
+      setSelectedDrawing({ type: 'ruler', winIdx });
+      setDragTarget({
+        type: 'sl',
+        winIdx,
+        startY: mouseY,
+        startPrice: effectiveSl,
+        startEntry: effectiveEntry,
+        startTp: effectiveTp,
+      });
+      return;
+    }
+    if ((hit === 'entry' || hit === 'ruler_body') && rulerExistsHere && scale?.tvVisuals) {
+      setSelectedDrawing({ type: 'ruler', winIdx });
+      if (isSecondaryRuler || !position) {
+        const effectiveEntry = activeSecRuler ? activeSecRuler.entryPrice : (plannedEntryPrice !== null ? plannedEntryPrice : (currentCandle?.close || 0));
+        const effectiveSl = activeSecRuler ? activeSecRuler.slPrice : parsedSl;
+        const effectiveTp = activeSecRuler ? activeSecRuler.tpPrice : parsedTp;
         setDragTarget({
           type: 'entry',
-          startY: mouseY,
-          startPrice: effectiveEntry,
-          startSl: parsedSl,
-          startTp: parsedTp,
-        });
-        return;
-      }
-      // Right Width Handle (stretches ruler bar span)
-      const wy = handleWidthY ?? (topY !== undefined && bottomY !== undefined ? (topY + bottomY) / 2 : entryY);
-      if (Math.hypot(mouseX - boxRight, mouseY - wy) <= 14) {
-        setDragTarget({
-          type: 'width',
+          winIdx,
           startX: mouseX,
           startY: mouseY,
-          startSpan: rulerBarSpan,
+          startPrice: clickedPrice,
+          startEntry: effectiveEntry,
+          startSl: effectiveSl,
+          startTp: effectiveTp,
+          startLogical: startLogicalCoord,
+          startAnchorIdx: currentAnchorIdx,
         });
-        return;
       }
+      return;
+    }
+    if (hit === 'width' && rulerExistsHere && scale?.tvVisuals) {
+      setSelectedDrawing({ type: 'ruler', winIdx });
+      setDragTarget({
+        type: 'width',
+        winIdx,
+        startX: mouseX,
+        startY: mouseY,
+        startSpan: activeSecRuler ? activeSecRuler.barSpan : rulerBarSpan,
+        startLogical: startLogicalCoord,
+      });
+      return;
+    }
+    if (hit === 'left_width' && rulerExistsHere && scale?.tvVisuals) {
+      setSelectedDrawing({ type: 'ruler', winIdx });
+      setDragTarget({
+        type: 'left_width',
+        winIdx,
+        startX: mouseX,
+        startY: mouseY,
+        startSpan: activeSecRuler ? activeSecRuler.barSpan : rulerBarSpan,
+        startLogical: startLogicalCoord,
+        startAnchorIdx: currentAnchorIdx,
+      });
+      return;
+    }
+    if (hit && hit.startsWith('h_')) {
+      const lineId = hit.slice(2);
+      setSelectedDrawing({ type: 'horizontal', id: lineId });
+      setDragTarget({ type: 'horizontal', lineId, startY: mouseY });
+      return;
+    }
+    if (hit && hit.startsWith('tl_')) {
+      const tlId = hit.slice(3);
+      setSelectedDrawing({ type: 'trendline', id: tlId });
+      return;
+    }
+    if (hit && hit.startsWith('rect_')) {
+      const rectId = hit.slice(5);
+      setSelectedDrawing({ type: 'rectangle', id: rectId });
+      return;
     }
 
-    // Check horizontal lines
-    for (const hl of horizontalLines) {
-      let ly: number | null = null;
-      if (series) {
-        try {
-          ly = series.priceToCoordinate(hl.price);
-        } catch {}
-      }
-      if (ly === null || !isFinite(ly)) {
-        ly = scale ? scale.priceToY(hl.price) : null;
-      }
-      if (ly !== null && Math.abs(mouseY - ly) <= 12) {
-        setDragTarget({ type: 'horizontal', lineId: hl.id, startY: mouseY });
-        return;
-      }
-    }
+    setSelectedDrawing(null);
   };
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => handleWindowMouseDown(e, 0);
@@ -2002,59 +2354,122 @@ export default function ManualBarReplay({
       }
     }
 
-    // If currently dragging TP, SL, Entry, Width, or Horizontal Line
+    // If currently dragging TP, SL, Entry, Width, Left-Width, or Horizontal Line
     if (dragTarget) {
-      const currentEntry = position ? position.entryPrice : (plannedEntryPrice !== null ? plannedEntryPrice : entryPrice);
+      const dragWinIdx = dragTarget.winIdx ?? winIdx;
+      const isSecondaryDrag = !syncRulerAcrossWindows && dragWinIdx > 0 && dragTarget.type !== 'horizontal';
+      const secRuler = isSecondaryDrag ? secondaryRulersRef.current[dragWinIdx] : undefined;
+      const currentEntry = secRuler
+        ? secRuler.entryPrice
+        : (position ? position.entryPrice : (plannedEntryPrice !== null ? plannedEntryPrice : entryPrice));
+      const activeDir = secRuler ? secRuler.direction : orderDirection;
       const minStep = (scale ? (scale.maxPrice - scale.minPrice) : currentEntry) * 0.001;
 
       if (dragTarget.type === 'tp') {
-        userCustomizedSlTp.current = true;
         let newTp = currentPrice;
-        if (orderDirection === 'long') {
+        if (activeDir === 'long') {
           newTp = Math.max(newTp, currentEntry + minStep);
         } else {
           newTp = Math.min(newTp, currentEntry - minStep);
         }
-        setTpPrice(formatPriceNumber(newTp, currentEntry));
-        const newSlDist = Math.abs(currentEntry - (parsedSl || 0));
-        if (newSlDist > 0) {
-          const newTpDist = Math.abs(newTp - currentEntry);
-          setRiskRewardRatio(Math.max(0.1, Math.round((newTpDist / newSlDist) * 100) / 100));
+        if (isSecondaryDrag && secRuler) {
+          setSecondaryRulers((prev) => ({
+            ...prev,
+            [dragWinIdx]: { ...secRuler, tpPrice: parseFloat(formatPriceNumber(newTp, currentEntry)) },
+          }));
+        } else {
+          userCustomizedSlTp.current = true;
+          setTpPrice(formatPriceNumber(newTp, currentEntry));
+          const newSlDist = Math.abs(currentEntry - (parsedSl || 0));
+          if (newSlDist > 0) {
+            const newTpDist = Math.abs(newTp - currentEntry);
+            setRiskRewardRatio(Math.max(0.1, Math.round((newTpDist / newSlDist) * 100) / 100));
+          }
         }
       } else if (dragTarget.type === 'sl') {
-        userCustomizedSlTp.current = true;
         let newSl = currentPrice;
-        if (orderDirection === 'long') {
+        if (activeDir === 'long') {
           newSl = Math.min(newSl, currentEntry - minStep);
         } else {
           newSl = Math.max(newSl, currentEntry + minStep);
         }
-        setSlPrice(formatPriceNumber(newSl, currentEntry));
-        const newSlDist = Math.abs(currentEntry - newSl);
-        const currTpDist = Math.abs((parsedTp || 0) - currentEntry);
-        if (newSlDist > 0 && currTpDist > 0) {
-          setRiskRewardRatio(Math.max(0.1, Math.round((currTpDist / newSlDist) * 100) / 100));
+        if (isSecondaryDrag && secRuler) {
+          setSecondaryRulers((prev) => ({
+            ...prev,
+            [dragWinIdx]: { ...secRuler, slPrice: parseFloat(formatPriceNumber(newSl, currentEntry)) },
+          }));
+        } else {
+          userCustomizedSlTp.current = true;
+          setSlPrice(formatPriceNumber(newSl, currentEntry));
+          const newSlDist = Math.abs(currentEntry - newSl);
+          const currTpDist = Math.abs((parsedTp || 0) - currentEntry);
+          if (newSlDist > 0 && currTpDist > 0) {
+            setRiskRewardRatio(Math.max(0.1, Math.round((currTpDist / newSlDist) * 100) / 100));
+          }
         }
       } else if (dragTarget.type === 'entry') {
-        userCustomizedSlTp.current = true;
-        const startPrice = dragTarget.startPrice || currentEntry;
-        const delta = currentPrice - startPrice;
-        const newEntry = currentPrice;
-        setPlannedEntryPrice(newEntry);
-        if (dragTarget.startSl !== undefined && !isNaN(dragTarget.startSl)) {
-          const newSl = dragTarget.startSl + delta;
-          setSlPrice(formatPriceNumber(newSl, newEntry));
+        // 1. Vertical move (smooth delta from exact mouse-down price so grabbing anywhere on box won't jump)
+        const baseClickPrice = dragTarget.startPrice ?? currentEntry;
+        const baseEntry = dragTarget.startEntry ?? currentEntry;
+        const deltaPrice = currentPrice - baseClickPrice;
+        const newEntry = baseEntry + deltaPrice;
+        const nextSl = dragTarget.startSl !== undefined && !isNaN(dragTarget.startSl) ? dragTarget.startSl + deltaPrice : undefined;
+        const nextTp = dragTarget.startTp !== undefined && !isNaN(dragTarget.startTp) ? dragTarget.startTp + deltaPrice : undefined;
+
+        // 2. Horizontal move (drag freely across candles & future breathing space)
+        let nextStartBarTime: string | null | undefined;
+        let nextAnchorOffset: number | null | undefined;
+        if (dragTarget.startAnchorIdx !== undefined) {
+          const chart = tvCharts.current[winIdx];
+          const winVisible = getWindowVisibleSlice(winIdx);
+          let deltaBars = 0;
+          if (chart && dragTarget.startLogical !== undefined) {
+            const logNow = chart.timeScale().coordinateToLogical(mouseX);
+            if (logNow !== null && typeof logNow === 'number' && isFinite(logNow)) {
+              deltaBars = Math.round(logNow - dragTarget.startLogical);
+            }
+          } else if (dragTarget.startX !== undefined) {
+            const displayCount = Math.min(65, winVisible.length);
+            const chartW = scale?.chartW || (rect.width - 74);
+            const barSpacing = chartW / Math.max(1, displayCount);
+            deltaBars = Math.round((mouseX - dragTarget.startX) / Math.max(1, barSpacing));
+          }
+          const newAnchorIdx = Math.max(0, dragTarget.startAnchorIdx + deltaBars);
+          if (winVisible.length > 0 && newAnchorIdx < winVisible.length) {
+            nextStartBarTime = winVisible[newAnchorIdx].time;
+            nextAnchorOffset = null;
+          } else if (winVisible.length > 0) {
+            nextStartBarTime = null;
+            nextAnchorOffset = newAnchorIdx - (winVisible.length - 1);
+          }
         }
-        if (dragTarget.startTp !== undefined && !isNaN(dragTarget.startTp)) {
-          const newTp = dragTarget.startTp + delta;
-          setTpPrice(formatPriceNumber(newTp, newEntry));
+
+        if (isSecondaryDrag && secRuler) {
+          setSecondaryRulers((prev) => ({
+            ...prev,
+            [dragWinIdx]: {
+              ...secRuler,
+              entryPrice: parseFloat(formatPriceNumber(newEntry, newEntry)),
+              slPrice: nextSl !== undefined ? parseFloat(formatPriceNumber(nextSl, newEntry)) : secRuler.slPrice,
+              tpPrice: nextTp !== undefined ? parseFloat(formatPriceNumber(nextTp, newEntry)) : secRuler.tpPrice,
+              startBarTime: nextStartBarTime !== undefined ? nextStartBarTime : secRuler.startBarTime,
+              anchorOffset: nextAnchorOffset !== undefined ? nextAnchorOffset : secRuler.anchorOffset,
+            },
+          }));
+        } else {
+          userCustomizedSlTp.current = true;
+          setPlannedEntryPrice(newEntry);
+          if (nextSl !== undefined) setSlPrice(formatPriceNumber(nextSl, newEntry));
+          if (nextTp !== undefined) setTpPrice(formatPriceNumber(nextTp, newEntry));
+          if (nextStartBarTime !== undefined) setRulerStartBarTime(nextStartBarTime);
+          if (nextAnchorOffset !== undefined) setRulerAnchorOffset(nextAnchorOffset);
         }
       } else if (dragTarget.type === 'width') {
         const deltaX = mouseX - (dragTarget.startX || mouseX);
         const chart = tvCharts.current[winIdx];
         let deltaBars = 0;
         if (chart) {
-          const log1 = chart.timeScale().coordinateToLogical(dragTarget.startX || mouseX);
+          const log1 = dragTarget.startLogical ?? chart.timeScale().coordinateToLogical(dragTarget.startX || mouseX);
           const log2 = chart.timeScale().coordinateToLogical(mouseX);
           if (log1 !== null && log2 !== null) {
             deltaBars = Math.round((log2 as number) - (log1 as number));
@@ -2067,8 +2482,56 @@ export default function ManualBarReplay({
           const barSpacing = chartW / Math.max(1, displayCount);
           deltaBars = Math.round(deltaX / Math.max(1, barSpacing));
         }
-        const newSpan = Math.max(5, Math.min(120, (dragTarget.startSpan || 25) + deltaBars));
-        setRulerBarSpan(newSpan);
+        const newSpan = Math.max(3, Math.min(150, (dragTarget.startSpan || 18) + deltaBars));
+        if (isSecondaryDrag && secRuler) {
+          setSecondaryRulers((prev) => ({
+            ...prev,
+            [dragWinIdx]: { ...secRuler, barSpan: newSpan },
+          }));
+        } else {
+          setRulerBarSpan(newSpan);
+        }
+      } else if (dragTarget.type === 'left_width' && dragTarget.startAnchorIdx !== undefined) {
+        const deltaX = mouseX - (dragTarget.startX || mouseX);
+        const chart = tvCharts.current[winIdx];
+        const winVisible = getWindowVisibleSlice(winIdx);
+        let deltaBars = 0;
+        if (chart) {
+          const log1 = dragTarget.startLogical ?? chart.timeScale().coordinateToLogical(dragTarget.startX || mouseX);
+          const log2 = chart.timeScale().coordinateToLogical(mouseX);
+          if (log1 !== null && log2 !== null) {
+            deltaBars = Math.round((log2 as number) - (log1 as number));
+          }
+        }
+        if (deltaBars === 0 && Math.abs(deltaX) > 2) {
+          const displayCount = Math.min(65, winVisible.length);
+          const chartW = scale?.chartW || (rect.width - 74);
+          const barSpacing = chartW / Math.max(1, displayCount);
+          deltaBars = Math.round(deltaX / Math.max(1, barSpacing));
+        }
+        const startSpan = dragTarget.startSpan || 18;
+        const clampedDelta = Math.min(startSpan - 3, deltaBars);
+        const newAnchorIdx = Math.max(0, dragTarget.startAnchorIdx + clampedDelta);
+        const actualDelta = newAnchorIdx - dragTarget.startAnchorIdx;
+        const newSpan = Math.max(3, Math.min(150, startSpan - actualDelta));
+        const nextStartBarTime = winVisible.length > 0 && newAnchorIdx < winVisible.length ? winVisible[newAnchorIdx].time : null;
+        const nextAnchorOffset = winVisible.length > 0 && newAnchorIdx >= winVisible.length ? newAnchorIdx - (winVisible.length - 1) : null;
+
+        if (isSecondaryDrag && secRuler) {
+          setSecondaryRulers((prev) => ({
+            ...prev,
+            [dragWinIdx]: {
+              ...secRuler,
+              barSpan: newSpan,
+              startBarTime: nextStartBarTime,
+              anchorOffset: nextAnchorOffset,
+            },
+          }));
+        } else {
+          setRulerBarSpan(newSpan);
+          setRulerStartBarTime(nextStartBarTime);
+          setRulerAnchorOffset(nextAnchorOffset);
+        }
       } else if (dragTarget.type === 'horizontal' && dragTarget.lineId) {
         setHorizontalLines(prev =>
           prev.map(l => (l.id === dragTarget.lineId ? { ...l, price: currentPrice } : l))
@@ -2108,43 +2571,7 @@ export default function ManualBarReplay({
     }
 
     // Hover detection for interactive feedback
-    let foundHover: string | null = null;
-    if (showTvVisuals && scale?.tvVisuals) {
-      const { tpY, slY, entryY, boxLeft, boxRight, boxCenterX, topY, bottomY, handleWidthY } = scale.tvVisuals;
-      const cx = boxCenterX ?? (boxLeft + boxRight) / 2;
-
-      if (tpY !== null && Math.hypot(mouseX - cx, mouseY - tpY) <= 12) {
-        foundHover = 'tp';
-      } else if (slY !== null && Math.hypot(mouseX - cx, mouseY - slY) <= 12) {
-        foundHover = 'sl';
-      } else if (entryY !== null && Math.hypot(mouseX - cx, mouseY - entryY) <= 12) {
-        foundHover = 'entry';
-      } else {
-        const wy = handleWidthY ?? (topY !== undefined && bottomY !== undefined ? (topY + bottomY) / 2 : entryY);
-        if (Math.hypot(mouseX - boxRight, mouseY - wy) <= 14) {
-          foundHover = 'width';
-        }
-      }
-    }
-
-    if (!foundHover) {
-      for (const hl of horizontalLines) {
-        let ly: number | null = null;
-        if (series) {
-          try {
-            ly = series.priceToCoordinate(hl.price);
-          } catch {}
-        }
-        if (ly === null || !isFinite(ly)) {
-          ly = scale ? scale.priceToY(hl.price) : null;
-        }
-        if (ly !== null && Math.abs(mouseY - ly) <= 12) {
-          foundHover = 'h_' + hl.id;
-          break;
-        }
-      }
-    }
-
+    const foundHover = hitTestDrawingAtPoint(winIdx, mouseX, mouseY);
     setHoverHandle(foundHover);
   };
 
@@ -2244,14 +2671,17 @@ export default function ManualBarReplay({
     if (dragTarget?.type === 'tp' || dragTarget?.type === 'sl' || hoverHandle === 'tp' || hoverHandle === 'sl') {
       return 'cursor-ns-resize';
     }
-    if (dragTarget?.type === 'entry' || hoverHandle === 'entry') {
+    if (dragTarget?.type === 'entry' || hoverHandle === 'entry' || hoverHandle === 'ruler_body') {
       return 'cursor-move';
     }
-    if (dragTarget?.type === 'width' || hoverHandle === 'width') {
+    if (dragTarget?.type === 'width' || dragTarget?.type === 'left_width' || hoverHandle === 'width' || hoverHandle === 'left_width') {
       return 'cursor-ew-resize';
     }
     if (dragTarget?.type === 'horizontal' || (hoverHandle && hoverHandle.startsWith('h_'))) {
       return 'cursor-row-resize';
+    }
+    if (hoverHandle && (hoverHandle.startsWith('tl_') || hoverHandle.startsWith('rect_'))) {
+      return 'cursor-pointer';
     }
     return 'cursor-default';
   };
@@ -2403,34 +2833,52 @@ export default function ManualBarReplay({
       const barSpacing = chartW / displayCount;
       const candleW = Math.max(2, barSpacing * 0.7);
 
-      // Draw TV Visuals Shaded Box (TradingView 风格闭合多空盈亏区间)
+      // Draw TV Visuals Shaded Box (TradingView 风格闭合多空盈亏区间; supports independent per-window rulers when unlinked)
+      const isSecondaryRulerWin = !syncRulerAcrossWindows && winIdx > 0;
+      const winSecRuler = isSecondaryRulerWin ? secondaryRulers[winIdx] : undefined;
+      const winRulerEntry = isSecondaryRulerWin ? (winSecRuler?.entryPrice ?? null) : activeOrPlannedEntry;
+      const winRulerSl = isSecondaryRulerWin ? (winSecRuler?.slPrice ?? null) : activeOrPlannedSl;
+      const winRulerTp = isSecondaryRulerWin ? (winSecRuler?.tpPrice ?? null) : activeOrPlannedTp;
+      const winRulerDir: 'long' | 'short' = isSecondaryRulerWin
+        ? (winSecRuler?.direction || 'long')
+        : (position ? position.direction : orderDirection);
+      const winRulerVisible = isSecondaryRulerWin ? Boolean(winSecRuler) : showTvVisuals;
+      const winRulerSpan = isSecondaryRulerWin ? (winSecRuler?.barSpan || 18) : (rulerBarSpan || 18);
+      const winRulerAnchorTime = isSecondaryRulerWin
+        ? (winSecRuler?.startBarTime ?? null)
+        : (position ? position.entryTime : rulerStartBarTime);
+      const winRulerAnchorOffset = isSecondaryRulerWin
+        ? (winSecRuler?.anchorOffset ?? null)
+        : (position ? null : rulerAnchorOffset);
+
       let tvBoxState: any = undefined;
-      if (showTvVisuals && showDrawings && activeOrPlannedEntry && activeOrPlannedSl) {
+      if (winRulerVisible && showDrawings && winRulerEntry && winRulerSl) {
         const series = tvSeries.current[winIdx];
         let entryY: number | null = null;
         let slY: number | null = null;
         let tpY: number | null = null;
         if (series) {
           try {
-            entryY = series.priceToCoordinate(activeOrPlannedEntry);
-            slY = series.priceToCoordinate(activeOrPlannedSl);
-            if (activeOrPlannedTp && activeOrPlannedTp > 0) {
-              tpY = series.priceToCoordinate(activeOrPlannedTp);
+            entryY = series.priceToCoordinate(winRulerEntry);
+            slY = series.priceToCoordinate(winRulerSl);
+            if (winRulerTp && winRulerTp > 0) {
+              tpY = series.priceToCoordinate(winRulerTp);
             }
           } catch {}
         }
-        if (entryY === null || !isFinite(entryY)) entryY = priceToY(activeOrPlannedEntry);
-        if (slY === null || !isFinite(slY)) slY = priceToY(activeOrPlannedSl);
-        if (tpY === null && activeOrPlannedTp && activeOrPlannedTp > 0) tpY = priceToY(activeOrPlannedTp);
+        if (entryY === null || !isFinite(entryY)) entryY = priceToY(winRulerEntry);
+        if (slY === null || !isFinite(slY)) slY = priceToY(winRulerSl);
+        if (tpY === null && winRulerTp && winRulerTp > 0) tpY = priceToY(winRulerTp);
 
-        // Calculate bounded box horizontally (TradingView timeScale synced)
-        const span = rulerBarSpan || 25;
-        const anchorTime = position ? position.entryTime : rulerStartBarTime;
+        // Calculate bounded box horizontally (TradingView timeScale synced across timeframes & future space)
+        const span = winRulerSpan;
+        const anchorTime = winRulerAnchorTime;
         const chart = tvCharts.current[winIdx];
         let boxLeft: number;
         let boxRight: number;
         let boxW: number;
         let boxCenterX: number;
+        let resolvedAnchorIdx = Math.max(0, winVisibleCandles.length - 1);
 
         if (chart) {
           const timeScale = chart.timeScale();
@@ -2438,20 +2886,35 @@ export default function ManualBarReplay({
           let endX: number | null = null;
 
           let anchorIdx = -1;
-          if (anchorTime) {
+          if (winRulerAnchorOffset !== null) {
+            anchorIdx = Math.max(0, winVisibleCandles.length - 1 + winRulerAnchorOffset);
+          } else if (anchorTime) {
             const anchorTs = parseTimestamp(anchorTime);
-            anchorIdx = winVisibleCandles.findIndex(c => {
-              if (c.time === anchorTime) return true;
+            let closestIdx = -1;
+            let closestDiff = Infinity;
+            for (let ci = 0; ci < winVisibleCandles.length; ci++) {
+              const c = winVisibleCandles[ci];
+              if (c.time === anchorTime) {
+                closestIdx = ci;
+                break;
+              }
               if (anchorTs > 0) {
                 const ts = c.timestamp || parseTimestamp(c.time);
-                return Math.abs(ts - anchorTs) < 300000;
+                if (ts > 0) {
+                  const diff = Math.abs(ts - anchorTs);
+                  if (diff < closestDiff) {
+                    closestDiff = diff;
+                    closestIdx = ci;
+                  }
+                }
               }
-              return false;
-            });
+            }
+            anchorIdx = closestIdx;
           }
           if (anchorIdx === -1) {
             anchorIdx = Math.max(0, winVisibleCandles.length - 1);
           }
+          resolvedAnchorIdx = anchorIdx;
 
           try {
             startX = timeScale.logicalToCoordinate(anchorIdx as any);
@@ -2488,12 +2951,12 @@ export default function ManualBarReplay({
           boxCenterX = boxLeft + boxW / 2;
         }
 
-        const activeOrPlannedDir = position ? position.direction : orderDirection;
+        const activeOrPlannedDir = winRulerDir;
         const topY = Math.min(entryY, slY, tpY !== null ? tpY : entryY);
         const bottomY = Math.max(entryY, slY, tpY !== null ? tpY : entryY);
         const handleWidthY = (topY + bottomY) / 2;
 
-        tvBoxState = { entryY, slY, tpY, boxLeft, boxRight, boxW, boxCenterX, topY, bottomY, handleWidthY };
+        tvBoxState = { entryY, slY, tpY, boxLeft, boxRight, boxW, boxCenterX, topY, bottomY, handleWidthY, anchorIdx: resolvedAnchorIdx };
 
         // Shaded Boxes:
         // For Long: Profit (TP to Entry) on top, Loss (Entry to SL) on bottom.
@@ -2553,11 +3016,12 @@ export default function ManualBarReplay({
           ly = priceToY(hl.price);
         }
         if (ly < 0 || ly > h) return;
+        const isSelected = selectedDrawing?.type === 'horizontal' && selectedDrawing.id === hl.id;
         const isHovered = activeWindowIndex === winIdx && (hoverHandle === 'h_' + hl.id || dragTarget?.lineId === hl.id);
 
         ctx.save?.();
-        ctx.strokeStyle = isHovered ? '#f59e0b' : (isDark ? 'rgba(245, 158, 11, 0.85)' : 'rgba(217, 119, 6, 0.85)');
-        ctx.lineWidth = isHovered ? 2.5 : 1.5;
+        ctx.strokeStyle = isSelected ? '#fbbf24' : (isHovered ? '#f59e0b' : (isDark ? 'rgba(245, 158, 11, 0.85)' : 'rgba(217, 119, 6, 0.85)'));
+        ctx.lineWidth = isSelected ? 2.5 : (isHovered ? 2.5 : 1.5);
         ctx.setLineDash?.([5, 3]);
         ctx.beginPath();
         ctx.moveTo(chartPadding.left, ly);
@@ -2609,15 +3073,30 @@ export default function ManualBarReplay({
         const rectH = Math.max(2, Math.abs(topY - bottomY));
         const rectX = Math.min(rx1, rx2);
         const rectW = Math.max(10, Math.abs(rx2 - rx1));
+        const isRectSelected = selectedDrawing?.type === 'rectangle' && selectedDrawing.id === rect.id;
+        const isRectHovered = hoverHandle === 'rect_' + rect.id;
 
         ctx.save?.();
-        ctx.fillStyle = isDark ? 'rgba(168, 85, 247, 0.18)' : 'rgba(168, 85, 247, 0.12)';
+        ctx.fillStyle = isRectSelected
+          ? (isDark ? 'rgba(192, 132, 252, 0.26)' : 'rgba(168, 85, 247, 0.20)')
+          : (isDark ? 'rgba(168, 85, 247, 0.18)' : 'rgba(168, 85, 247, 0.12)');
         ctx.fillRect(rectX, rectY, rectW, rectH);
-        ctx.strokeStyle = '#a855f7';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash?.([4, 2]);
+        ctx.strokeStyle = isRectSelected ? '#e879f9' : (isRectHovered ? '#c084fc' : '#a855f7');
+        ctx.lineWidth = isRectSelected ? 2.5 : 1.5;
+        if (!isRectSelected) ctx.setLineDash?.([4, 2]);
         ctx.strokeRect(rectX, rectY, rectW, rectH);
         ctx.setLineDash?.([]);
+        if (isRectSelected) {
+          [[rectX, rectY], [rectX + rectW, rectY], [rectX, rectY + rectH], [rectX + rectW, rectY + rectH]].forEach(([cx, cy]) => {
+            ctx.beginPath();
+            ctx.arc?.(cx, cy, 4, 0, Math.PI * 2);
+            ctx.fillStyle = '#ffffff';
+            ctx.fill();
+            ctx.strokeStyle = '#a855f7';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          });
+        }
         ctx.restore?.();
       });
 
@@ -2671,13 +3150,26 @@ export default function ManualBarReplay({
             } catch {}
           }
 
+          const isTlSelected = selectedDrawing?.type === 'trendline' && selectedDrawing.id === tl.id;
+          const isTlHovered = hoverHandle === 'tl_' + tl.id;
           ctx.save?.();
-          ctx.strokeStyle = '#0284c7';
-          ctx.lineWidth = 2;
+          ctx.strokeStyle = isTlSelected ? '#38bdf8' : (isTlHovered ? '#0ea5e9' : '#0284c7');
+          ctx.lineWidth = isTlSelected ? 3 : 2;
           ctx.beginPath();
           ctx.moveTo(x1, y1);
           ctx.lineTo(x2, y2);
           ctx.stroke();
+          if (isTlSelected) {
+            [[x1, y1], [x2, y2]].forEach(([cx, cy]) => {
+              ctx.beginPath();
+              ctx.arc?.(cx, cy, 4.5, 0, Math.PI * 2);
+              ctx.fillStyle = '#ffffff';
+              ctx.fill();
+              ctx.strokeStyle = '#38bdf8';
+              ctx.lineWidth = 2;
+              ctx.stroke();
+            });
+          }
           ctx.restore?.();
         });
 
@@ -2855,9 +3347,21 @@ export default function ManualBarReplay({
       if (showEma9) drawIndLine(calculateEMA(winVisibleCandles, 9), '#38bdf8');
 
       // Draw TradingView position lines & draggable handles
-      if (showTvVisuals && showDrawings && tvBoxState && activeOrPlannedEntry && activeOrPlannedSl) {
+      if (winRulerVisible && showDrawings && tvBoxState && winRulerEntry && winRulerSl) {
         const { entryY, slY, tpY, boxLeft, boxRight, boxW, boxCenterX, topY, bottomY, handleWidthY } = tvBoxState;
-        const activeOrPlannedDir = position ? position.direction : orderDirection;
+        const activeOrPlannedDir = winRulerDir;
+        const isThisRulerSelected =
+          selectedDrawing?.type === 'ruler' && (syncRulerAcrossWindows || selectedDrawing.winIdx === winIdx);
+
+        if (isThisRulerSelected && topY !== undefined && bottomY !== undefined) {
+          ctx.save?.();
+          ctx.strokeStyle = '#a855f7';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash?.([4, 3]);
+          ctx.strokeRect(boxLeft - 2, Math.min(topY, bottomY) - 2, boxW + 4, Math.abs(bottomY - topY) + 4);
+          ctx.setLineDash?.([]);
+          ctx.restore?.();
+        }
 
         const drawRoundedRect = (c: CanvasRenderingContext2D, rx: number, ry: number, rw: number, rh: number, radius: number) => {
           c.beginPath();
@@ -2913,60 +3417,75 @@ export default function ManualBarReplay({
           ctx.stroke();
         }
 
-        // 4. Central TradingView Info Pill Badges (Target & Stop badges)
-        const badgeW = Math.min(132, Math.max(90, boxW - 16));
+        // 4. Central TradingView Info Pill Badges (auto-offset outside tight zones to prevent overlap)
+        const badgeW = Math.min(144, Math.max(108, boxW - 12));
         const badgeH = 34;
+        const clampedBadgeX = Math.max(chartPadding.left + 4, Math.min(w - chartPadding.right - badgeW - 4, boxCenterX - badgeW / 2));
+        const clampedTextX = clampedBadgeX + badgeW / 2;
 
         // Target (Profit) Badge
         if (tpY !== null) {
+          const profitZoneH = Math.abs(entryY - tpY);
           const profitMidY = (entryY + tpY) / 2;
-          const targetDistVal = Math.abs((activeOrPlannedTp || activeOrPlannedEntry) - activeOrPlannedEntry);
-          const targetPctVal = activeOrPlannedEntry > 0 ? ((targetDistVal / activeOrPlannedEntry) * 100).toFixed(2) : '0.00';
-          const rrText = (currentRR || 2).toFixed(2);
+          const targetDistVal = Math.abs((winRulerTp || winRulerEntry) - winRulerEntry);
+          const slDistForRR = Math.abs(winRulerEntry - winRulerSl);
+          const targetPctVal = winRulerEntry > 0 ? ((targetDistVal / winRulerEntry) * 100).toFixed(2) : '0.00';
+          const rrNum = slDistForRR > 0 ? targetDistVal / slDistForRR : (currentRR || 2);
+          const rrText = rrNum.toFixed(2);
 
           ctx.save?.();
-          const badgeX = boxCenterX - badgeW / 2;
-          const badgeY = profitMidY - badgeH / 2;
-          drawRoundedRect(ctx, badgeX, badgeY, badgeW, badgeH, 4);
-          ctx.fillStyle = isDark ? 'rgba(19, 23, 34, 0.90)' : 'rgba(255, 255, 255, 0.95)';
+          let badgeY = profitMidY - badgeH / 2;
+          if (profitZoneH < badgeH + 8) {
+            badgeY = activeOrPlannedDir === 'long' ? tpY - badgeH - 6 : tpY + 6;
+          }
+          badgeY = Math.max(6, Math.min(h - badgeH - 26, badgeY));
+          drawRoundedRect(ctx, clampedBadgeX, badgeY, badgeW, badgeH, 4);
+          ctx.fillStyle = isDark ? 'rgba(19, 23, 34, 0.92)' : 'rgba(255, 255, 255, 0.96)';
           ctx.fill();
-          ctx.strokeStyle = isDark ? 'rgba(8, 153, 129, 0.6)' : 'rgba(8, 153, 129, 0.45)';
+          ctx.strokeStyle = isDark ? 'rgba(8, 153, 129, 0.65)' : 'rgba(8, 153, 129, 0.45)';
           ctx.lineWidth = 1;
           ctx.stroke();
 
           ctx.textAlign = 'center';
           ctx.fillStyle = '#089981';
           ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-          ctx.fillText(`目标: +${formatPriceNumber(targetDistVal, activeOrPlannedEntry)} (${targetPctVal}%)`, boxCenterX, badgeY + 13);
+          ctx.fillText(`目标: +${formatPriceNumber(targetDistVal, winRulerEntry)} (${targetPctVal}%)`, clampedTextX, badgeY + 13);
           ctx.fillStyle = isDark ? '#94a3b8' : '#64748b';
           ctx.font = '9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-          ctx.fillText(`盈亏比: 1 : ${rrText}`, boxCenterX, badgeY + 27);
+          ctx.fillText(`盈亏比: 1 : ${rrText}`, clampedTextX, badgeY + 27);
           ctx.restore?.();
         }
 
         // Stop (Loss) Badge
         {
+          const lossZoneH = Math.abs(entryY - slY);
           const lossMidY = (entryY + slY) / 2;
-          const slDistVal = Math.abs(activeOrPlannedEntry - activeOrPlannedSl);
-          const slPctVal = activeOrPlannedEntry > 0 ? ((slDistVal / activeOrPlannedEntry) * 100).toFixed(2) : '0.00';
+          const slDistVal = Math.abs(winRulerEntry - winRulerSl);
+          const slPctVal = winRulerEntry > 0 ? ((slDistVal / winRulerEntry) * 100).toFixed(2) : '0.00';
+          const badgeLoss = isSecondaryRulerWin
+            ? Math.round(slDistVal * activeLots * contractSize * 100) / 100
+            : projectedLoss;
 
           ctx.save?.();
-          const badgeX = boxCenterX - badgeW / 2;
-          const badgeY = lossMidY - badgeH / 2;
-          drawRoundedRect(ctx, badgeX, badgeY, badgeW, badgeH, 4);
-          ctx.fillStyle = isDark ? 'rgba(19, 23, 34, 0.90)' : 'rgba(255, 255, 255, 0.95)';
+          let badgeY = lossMidY - badgeH / 2;
+          if (lossZoneH < badgeH + 8) {
+            badgeY = activeOrPlannedDir === 'long' ? slY + 6 : slY - badgeH - 6;
+          }
+          badgeY = Math.max(6, Math.min(h - badgeH - 26, badgeY));
+          drawRoundedRect(ctx, clampedBadgeX, badgeY, badgeW, badgeH, 4);
+          ctx.fillStyle = isDark ? 'rgba(19, 23, 34, 0.92)' : 'rgba(255, 255, 255, 0.96)';
           ctx.fill();
-          ctx.strokeStyle = isDark ? 'rgba(242, 54, 69, 0.6)' : 'rgba(242, 54, 69, 0.45)';
+          ctx.strokeStyle = isDark ? 'rgba(242, 54, 69, 0.65)' : 'rgba(242, 54, 69, 0.45)';
           ctx.lineWidth = 1;
           ctx.stroke();
 
           ctx.textAlign = 'center';
           ctx.fillStyle = '#f23645';
           ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-          ctx.fillText(`止损: -${formatPriceNumber(slDistVal, activeOrPlannedEntry)} (-${slPctVal}%)`, boxCenterX, badgeY + 13);
+          ctx.fillText(`止损: -${formatPriceNumber(slDistVal, winRulerEntry)} (-${slPctVal}%)`, clampedTextX, badgeY + 13);
           ctx.fillStyle = isDark ? '#94a3b8' : '#64748b';
           ctx.font = '9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-          ctx.fillText(`风险额: $${projectedLoss.toFixed(2)}`, boxCenterX, badgeY + 27);
+          ctx.fillText(`风险额: $${badgeLoss.toFixed(2)}`, clampedTextX, badgeY + 27);
           ctx.restore?.();
         }
 
@@ -2995,8 +3514,8 @@ export default function ManualBarReplay({
           ctx.stroke();
         }
 
-        // Center / Entry Handle (moves entire position up/down)
-        if (!position) {
+        // Center / Entry Handle (moves entire position in 2D)
+        if (isSecondaryRulerWin || !position) {
           const isEntryActive = activeWindowIndex === winIdx && (dragTarget?.type === 'entry' || hoverHandle === 'entry');
           ctx.beginPath();
           ctx.arc?.(boxCenterX, entryY, isEntryActive ? 7 : 5.5, 0, Math.PI * 2);
@@ -3007,15 +3526,23 @@ export default function ManualBarReplay({
           ctx.stroke();
         }
 
-        // Width Handle (on right edge, allows stretching bar span)
+        // Width Handles (on both left and right edges, allowing stretching bar span from either side)
         {
-          const isWidthActive = activeWindowIndex === winIdx && (dragTarget?.type === 'width' || hoverHandle === 'width');
           const wy = handleWidthY ?? ((topY + bottomY) / 2);
+          const isRightWidthActive = activeWindowIndex === winIdx && (dragTarget?.type === 'width' || hoverHandle === 'width');
           drawRoundedRect(ctx, boxRight - 3, wy - 9, 6, 18, 3);
           ctx.fillStyle = '#ffffff';
           ctx.fill();
-          ctx.strokeStyle = isWidthActive ? '#8B5CF6' : '#787b86';
-          ctx.lineWidth = isWidthActive ? 2 : 1.5;
+          ctx.strokeStyle = isRightWidthActive ? '#8B5CF6' : '#787b86';
+          ctx.lineWidth = isRightWidthActive ? 2 : 1.5;
+          ctx.stroke();
+
+          const isLeftWidthActive = activeWindowIndex === winIdx && (dragTarget?.type === 'left_width' || hoverHandle === 'left_width');
+          drawRoundedRect(ctx, boxLeft - 3, wy - 9, 6, 18, 3);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.strokeStyle = isLeftWidthActive ? '#8B5CF6' : '#787b86';
+          ctx.lineWidth = isLeftWidthActive ? 2 : 1.5;
           ctx.stroke();
         }
 
@@ -3159,9 +3686,10 @@ export default function ManualBarReplay({
     visibleCandles, windowCount, windowTimeframes, windowCandles, 
     position, currentCandle, showTvVisuals, orderDirection, 
     parsedSl, parsedTp, activeLots, floatingProfit, floatingPct, 
-    plannedEntryPrice, rulerStartBarTime, rulerBarSpan, currentRR, projectedLoss,
+    plannedEntryPrice, rulerStartBarTime, rulerAnchorOffset, rulerBarSpan, currentRR, projectedLoss,
+    syncRulerAcrossWindows, secondaryRulers,
     horizontalLines, trendLines, rectangles, isDrawingTrend, trendStart, trendCurrent, 
-    isDrawingRect, rectStart, rectCurrent, hoverHandle, dragTarget, activeTool, mousePos,
+    isDrawingRect, rectStart, rectCurrent, hoverHandle, dragTarget, selectedDrawing, activeTool, mousePos,
     showMa20, showMa50, showMa200, showEma9, showBollinger, showVolume, showRsi,
     showDrawings, syncHoverTime, activeWindowIndex, getWindowVisibleSlice
   ]);
@@ -3347,11 +3875,7 @@ export default function ManualBarReplay({
     const isPrimary = winIdx === 0;
     const isActive = activeWindowIndex === winIdx;
 
-    const minCanvasHeight = windowCount === 1 
-      ? 'min-h-[460px]' 
-      : windowCount === 2 
-      ? (isFullscreen ? 'min-h-[360px]' : 'min-h-[280px]') 
-      : 'min-h-[220px]';
+    const minCanvasHeight = windowCount === 4 ? 'min-h-[180px]' : 'min-h-[240px]';
 
     return (
       <div
@@ -3422,7 +3946,7 @@ export default function ManualBarReplay({
         </div>
 
         {/* TradingView Chart Container + Drawing Canvas Overlay */}
-        <div className="relative flex-1 h-full min-h-0 bg-white dark:bg-[#0b0f19] overflow-hidden">
+        <div className={`relative flex-1 ${minCanvasHeight} bg-white dark:bg-[#0b0f19] overflow-hidden`}>
           {/* TradingView Top-Left In-Chart HUD & Quick Trade Buttons */}
           {isPrimary && (
             <div className="absolute top-2 left-3 z-10 pointer-events-auto flex flex-col space-y-1.5 select-none">
@@ -3499,7 +4023,7 @@ export default function ManualBarReplay({
               tvContainers.current[winIdx] = el;
             }}
             data-testid={`tv-container-${winIdx}`}
-            className={`w-full h-full ${minCanvasHeight} block select-none`}
+            className="absolute inset-0 w-full h-full block select-none"
           />
 
           {/* Canvas for Drawing Tools / Overlays / Fallback */}
@@ -3516,8 +4040,49 @@ export default function ManualBarReplay({
             onMouseDown={(e) => handleWindowMouseDown(e, winIdx)}
             onMouseMove={(e) => handleWindowMouseMove(e, winIdx)}
             onMouseUp={() => handleWindowMouseUp(winIdx)}
-            onMouseLeave={(e) => handleWindowMouseLeave(winIdx)}
+            onMouseLeave={() => handleWindowMouseLeave(winIdx)}
           />
+
+          {/* Selected Drawing Floating Delete Pill (TradingView-style quick delete) */}
+          {isActive &&
+            selectedDrawing &&
+            (selectedDrawing.type !== 'ruler' || syncRulerAcrossWindows || selectedDrawing.winIdx === winIdx) && (
+            <div className="absolute top-2 right-16 z-30 flex items-center space-x-1.5 bg-white/95 dark:bg-[#0f1422]/95 backdrop-blur-md px-2.5 py-1 rounded-lg border border-purple-500/50 shadow-xl text-[11px] select-none">
+              <span className="text-gray-700 dark:text-gray-200 font-medium">
+                已选中：
+                {selectedDrawing.type === 'ruler'
+                  ? '多空盈亏标尺'
+                  : selectedDrawing.type === 'horizontal'
+                  ? '水平线'
+                  : selectedDrawing.type === 'trendline'
+                  ? '趋势线'
+                  : '矩形区域'}
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  deleteSelectedDrawing(selectedDrawing);
+                }}
+                className="px-2 py-0.5 rounded bg-rose-500 hover:bg-rose-600 text-white font-semibold flex items-center space-x-1 transition cursor-pointer"
+                title="删除选中画线 (Delete / Backspace)"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>删除 (Del)</span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedDrawing(null);
+                }}
+                className="p-0.5 rounded text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 transition cursor-pointer"
+                title="取消选中 (Esc)"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
 
           {/* Active drawing tool guidance in active window */}
           {isActive && activeTool !== 'pointer' && (
@@ -3530,12 +4095,16 @@ export default function ManualBarReplay({
               ) : activeTool === 'long' ? (
                 <span className="text-emerald-300 font-semibold flex items-center space-x-1">
                   <Crosshair className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>📍 做多标尺已就绪：点击放置，多周期视窗同步显示</span>
+                  <span>
+                    📍 做多标尺已就绪：点击任意位置放置（{syncRulerAcrossWindows ? '多屏联动显示' : '各窗口独立不联动'}）
+                  </span>
                 </span>
               ) : activeTool === 'short' ? (
                 <span className="text-rose-300 font-semibold flex items-center space-x-1">
                   <Crosshair className="w-3.5 h-3.5 text-rose-400" />
-                  <span>📍 做空标尺已就绪：点击放置，多周期视窗同步显示</span>
+                  <span>
+                    📍 做空标尺已就绪：点击任意位置放置（{syncRulerAcrossWindows ? '多屏联动显示' : '各窗口独立不联动'}）
+                  </span>
                 </span>
               ) : activeTool === 'horizontal' ? (
                 <span className="text-amber-300 font-semibold flex items-center space-x-1">
@@ -3565,14 +4134,14 @@ export default function ManualBarReplay({
       ref={containerRef}
       className={`tradingview-workspace font-sans text-gray-900 dark:text-gray-200 bg-white dark:bg-[#0b0f19] rounded-xl border border-gray-200 dark:border-white/10 shadow-2xl flex flex-col overflow-hidden transition-all duration-200 ${
         isFullscreen
-          ? 'fixed inset-0 z-50 rounded-none border-none h-screen w-screen overflow-y-auto'
-          : 'w-full'
+          ? 'fixed inset-0 z-50 rounded-none border-none h-screen w-screen'
+          : 'w-full h-[calc(100vh-77px)] min-h-[680px]'
       }`}
     >
 
 
       {/* 2. MAIN WORKSPACE ROW (Left Vertical Toolbar + Center Chart + Right Order Panel) */}
-      <div className="flex flex-1 overflow-hidden relative items-stretch">
+      <div className="flex flex-1 min-h-0 overflow-hidden relative items-stretch">
         {/* 2.0 TRADINGVIEW LEFT VERTICAL DRAWING TOOLBAR (经典原生左侧垂直工具栏) */}
         <div className="w-11 sm:w-12 bg-white dark:bg-[#0f1422] border-r border-gray-200 dark:border-white/10 flex flex-col items-center py-2 space-y-1.5 z-20 shrink-0 select-none">
           <span className="sr-only">手动画线工具:</span>
@@ -3656,15 +4225,14 @@ export default function ManualBarReplay({
             type="button"
             onClick={() => {
               setShowDrawings(true);
-              setActiveTool('long');
-              handleSwitchDirection('long');
+              setActiveTool((prev) => (prev === 'long' ? 'pointer' : 'long'));
             }}
             className={`p-2 rounded-lg transition ${
               activeTool === 'long'
                 ? 'bg-[#089981] text-white shadow-xs'
                 : 'text-gray-500 hover:text-[#089981] hover:bg-[#089981]/10 dark:text-gray-400 dark:hover:text-emerald-400 dark:hover:bg-white/10'
             }`}
-            title="做多画线标尺：测算做多盈亏比与风控"
+            title="做多画线标尺：点击图表任意位置放置，支持全边拖拽调价与整体移动"
           >
             <TrendingUp className="w-4 h-4" />
             <span className="sr-only">做多画线标尺</span>
@@ -3675,15 +4243,14 @@ export default function ManualBarReplay({
             type="button"
             onClick={() => {
               setShowDrawings(true);
-              setActiveTool('short');
-              handleSwitchDirection('short');
+              setActiveTool((prev) => (prev === 'short' ? 'pointer' : 'short'));
             }}
             className={`p-2 rounded-lg transition ${
               activeTool === 'short'
                 ? 'bg-[#f23645] text-white shadow-xs'
                 : 'text-gray-500 hover:text-[#f23645] hover:bg-[#f23645]/10 dark:text-gray-400 dark:hover:text-rose-400 dark:hover:bg-white/10'
             }`}
-            title="做空画线标尺：测算做空盈亏比与风控"
+            title="做空画线标尺：点击图表任意位置放置，支持全边拖拽调价与整体移动"
           >
             <TrendingDown className="w-4 h-4" />
             <span className="sr-only">做空画线标尺</span>
@@ -3721,17 +4288,31 @@ export default function ManualBarReplay({
             <span className="sr-only">切换画线显示</span>
           </button>
 
-          {/* Clear All Drawings */}
-          {(horizontalLines.length > 0 || trendLines.length > 0 || rectangles.length > 0) && (
+          {/* Clear All Drawings / Delete Selected Drawing */}
+          {(horizontalLines.length > 0 ||
+            trendLines.length > 0 ||
+            rectangles.length > 0 ||
+            (showTvVisuals && showDrawings) ||
+            (showDrawings && Object.keys(secondaryRulers).length > 0)) && (
             <button
               type="button"
               onClick={() => {
-                setHorizontalLines([]);
-                setTrendLines([]);
-                setRectangles([]);
+                if (selectedDrawing) {
+                  deleteSelectedDrawing(selectedDrawing);
+                } else {
+                  setHorizontalLines([]);
+                  setTrendLines([]);
+                  setRectangles([]);
+                  setShowTvVisuals(false);
+                  setPlannedEntryPrice(null);
+                  setRulerStartBarTime(null);
+                  setRulerAnchorOffset(null);
+                  setSecondaryRulers({});
+                  setSelectedDrawing(null);
+                }
               }}
               className="p-2 rounded-lg text-rose-500 hover:bg-rose-500/10 transition"
-              title="清空画线"
+              title={selectedDrawing ? '删除选中画线 (Delete)' : '清空所有画线与标尺'}
             >
               <Trash2 className="w-4 h-4" />
               <span className="sr-only">清空画线</span>
@@ -3746,7 +4327,7 @@ export default function ManualBarReplay({
             {/* Left: Symbol Search, Timeframe, Indicators, Reload, Info */}
             <div className="flex flex-wrap items-center gap-2">
               {/* Symbol Selector */}
-              <div className="w-36 sm:w-44 relative z-50">
+              <div className="w-48 sm:w-60 relative z-50">
                 <label className="sr-only">回测标的品种</label>
                 <SymbolSearchSelect
                   value={symbol}
@@ -3956,6 +4537,26 @@ export default function ManualBarReplay({
                 ))}
               </div>
 
+              {/* Multi-window Ruler Sync Toggle */}
+              {windowCount > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setSyncRulerAcrossWindows((prev) => !prev)}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold border transition flex items-center space-x-1 ${
+                    syncRulerAcrossWindows
+                      ? 'bg-purple-600/15 text-purple-600 dark:text-purple-400 border-purple-500/40'
+                      : 'bg-white dark:bg-[#0b0f19] text-gray-600 dark:text-gray-300 border-gray-200 dark:border-white/10 hover:bg-gray-100 dark:hover:bg-white/5'
+                  }`}
+                  title={
+                    syncRulerAcrossWindows
+                      ? '当前：多屏联动显示同一标尺（点击切换为各窗口独立画线）'
+                      : '当前：多屏标尺独立不联动（点击切换为多屏同步显示）'
+                  }
+                >
+                  <span>{syncRulerAcrossWindows ? '标尺联动' : '标尺独立'}</span>
+                </button>
+              )}
+
               {/* Toggle Order Panel */}
               <button
                 type="button"
@@ -4031,14 +4632,14 @@ export default function ManualBarReplay({
           )}
 
           {/* Chart Window(s) Grid */}
-          <div className={`grid gap-1.5 flex-1 p-1 h-full min-h-0 ${
+          <div className={`grid gap-1.5 flex-1 p-1 min-h-0 ${
             windowCount === 1 
-              ? 'grid-cols-1' 
+              ? 'grid-cols-1 grid-rows-1' 
               : windowCount === 2 
-              ? 'grid-cols-1 lg:grid-cols-2' 
+              ? 'grid-cols-1 lg:grid-cols-2 lg:grid-rows-1' 
               : windowCount === 3 
-              ? 'grid-cols-1 md:grid-cols-3' 
-              : 'grid-cols-1 md:grid-cols-2'
+              ? 'grid-cols-1 md:grid-cols-3 md:grid-rows-1' 
+              : 'grid-cols-1 md:grid-cols-2 md:grid-rows-2'
           }`}>
             {Array.from({ length: windowCount }, (_, i) => renderWindow(i))}
           </div>
@@ -4207,7 +4808,7 @@ export default function ManualBarReplay({
 
         {/* 2.3 RIGHT DOCK: TRADINGVIEW ORDER TICKET & RISK CALCULATOR */}
         {isOrderPanelOpen && (
-          <div className="w-80 sm:w-88 bg-gray-50 dark:bg-[#0f1422] border-l border-gray-200 dark:border-white/10 flex flex-col shrink-0 text-xs p-3 space-y-2 z-10 text-gray-800 dark:text-gray-200 overflow-hidden justify-between">
+          <div className="w-80 sm:w-88 bg-gray-50 dark:bg-[#0f1422] border-l border-gray-200 dark:border-white/10 flex flex-col shrink-0 text-xs p-3 space-y-2 z-10 text-gray-800 dark:text-gray-200 overflow-y-auto justify-between">
             <div className="space-y-2">
               <div className="flex items-center justify-between pb-1.5 border-b border-gray-200 dark:border-white/10">
                 <div className="flex items-center space-x-1.5 font-bold text-gray-900 dark:text-white">
@@ -4255,16 +4856,33 @@ export default function ManualBarReplay({
                 </div>
               </div>
 
-              {/* Visual checkbox */}
-              <label className="flex items-center space-x-2 text-[11px] text-gray-600 dark:text-gray-400 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={showTvVisuals}
-                  onChange={(e) => setShowTvVisuals(e.target.checked)}
-                  className="rounded border-gray-300 dark:border-white/10 text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#0b0f19]"
-                />
-                <span>图表显示多空盈亏标尺</span>
-              </label>
+              {/* Visual checkboxes */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center space-x-2 text-[11px] text-gray-600 dark:text-gray-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showTvVisuals}
+                    onChange={(e) => setShowTvVisuals(e.target.checked)}
+                    className="rounded border-gray-300 dark:border-white/10 text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#0b0f19]"
+                  />
+                  <span>图表显示多空盈亏标尺</span>
+                </label>
+
+                {windowCount > 1 && (
+                  <label
+                    className="flex items-center space-x-1.5 text-[11px] text-gray-600 dark:text-gray-400 cursor-pointer"
+                    title="关闭后，主控窗口与联动窗口可各自独立绘制和删除做多/做空标尺，互不干扰"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={syncRulerAcrossWindows}
+                      onChange={(e) => setSyncRulerAcrossWindows(e.target.checked)}
+                      className="rounded border-gray-300 dark:border-white/10 text-purple-600 focus:ring-purple-500 bg-white dark:bg-[#0b0f19]"
+                    />
+                    <span>多屏联动标尺</span>
+                  </label>
+                )}
+              </div>
 
               {/* 1. Account Capital & 2. Risk % (2 Columns) */}
               <div className="grid grid-cols-2 gap-2">
@@ -4590,7 +5208,7 @@ export default function ManualBarReplay({
       </div>
 
       {/* 3. TRADINGVIEW STRATEGY TESTER BOTTOM DOCK */}
-      <div className="border-t border-gray-200 dark:border-white/10 bg-gray-50 dark:bg-[#0f1422] flex flex-col z-10">
+      <div className="border-t border-gray-200 dark:border-white/10 bg-gray-50 dark:bg-[#0f1422] flex flex-col shrink-0 z-10">
         {/* Dock Tab Bar (Height ~38px) */}
         <div className="px-3 py-1.5 bg-gray-50 dark:bg-[#0f1422] flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 dark:border-white/10 text-xs">
           {/* Left Dock Tabs */}
@@ -4692,15 +5310,15 @@ export default function ManualBarReplay({
 
         {/* Dock Content Body */}
         {isBottomDockOpen && (
-          <div className="p-4 bg-white dark:bg-[#0b0f19] no-scrollbar">
+          <div className="px-3 py-2 bg-white dark:bg-[#0b0f19] max-h-[212px] overflow-y-auto">
             {bottomDockTab === 'strategy' ? (
-              <div className="space-y-4">
+              <div className="space-y-2">
                 {/* Sub-tabs inside Strategy Tester */}
-                <div className="border-b border-gray-200 dark:border-white/10 -mt-1 pb-2 flex space-x-6 text-xs font-bold">
+                <div className="border-b border-gray-200 dark:border-white/10 pb-1.5 flex space-x-6 text-xs font-bold">
                   <button
                     type="button"
                     onClick={() => setStatsTab('summary')}
-                    className={`pb-2 border-b-2 flex items-center space-x-1.5 transition ${
+                    className={`pb-1 border-b-2 flex items-center space-x-1.5 transition ${
                       statsTab === 'summary'
                         ? 'border-purple-600 text-purple-600 dark:text-purple-400'
                         : 'border-transparent text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200'
@@ -4712,7 +5330,7 @@ export default function ManualBarReplay({
                   <button
                     type="button"
                     onClick={() => setStatsTab('curve')}
-                    className={`pb-2 border-b-2 flex items-center space-x-1.5 transition ${
+                    className={`pb-1 border-b-2 flex items-center space-x-1.5 transition ${
                       statsTab === 'curve'
                         ? 'border-purple-600 text-purple-600 dark:text-purple-400'
                         : 'border-transparent text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200'
@@ -4724,7 +5342,7 @@ export default function ManualBarReplay({
                   <button
                     type="button"
                     onClick={() => setStatsTab('trades')}
-                    className={`pb-2 border-b-2 flex items-center space-x-1.5 transition ${
+                    className={`pb-1 border-b-2 flex items-center space-x-1.5 transition ${
                       statsTab === 'trades'
                         ? 'border-purple-600 text-purple-600 dark:text-purple-400'
                         : 'border-transparent text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200'
@@ -4737,12 +5355,12 @@ export default function ManualBarReplay({
 
                 {/* Tab 1: Summary */}
                 {statsTab === 'summary' && (
-                  <div className="space-y-4">
+                  <div className="space-y-2">
                     {/* Primary 6 KPIs */}
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                      <div className="bg-gray-50 dark:bg-[#0f1422] p-3 rounded-xl border border-gray-200 dark:border-white/10">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                      <div className="bg-gray-50 dark:bg-[#0f1422] px-3 py-2 rounded-xl border border-gray-200 dark:border-white/10">
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 font-medium">当前/最终净值</p>
-                        <p className={`text-base sm:text-lg font-bold font-mono mt-1 ${currentEquity >= accountCapital ? 'text-emerald-500 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'}`}>
+                        <p className={`text-base sm:text-lg font-bold font-mono mt-0.5 leading-tight ${currentEquity >= accountCapital ? 'text-emerald-500 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'}`}>
                           ${currentEquity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </p>
                         <span className="text-[10px] text-gray-500 font-mono">
@@ -4750,9 +5368,9 @@ export default function ManualBarReplay({
                         </span>
                       </div>
 
-                      <div className="bg-gray-50 dark:bg-[#0f1422] p-3 rounded-xl border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-50 dark:bg-[#0f1422] px-3 py-2 rounded-xl border border-gray-200 dark:border-white/10">
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 font-medium">累计净利润 (Net Profit)</p>
-                        <p className={`text-base sm:text-lg font-bold font-mono mt-1 ${totalNetProfit >= 0 ? 'text-emerald-500 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'}`}>
+                        <p className={`text-base sm:text-lg font-bold font-mono mt-0.5 leading-tight ${totalNetProfit >= 0 ? 'text-emerald-500 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'}`}>
                           {totalNetProfit >= 0 ? `+$${totalNetProfit.toFixed(2)}` : `-$${Math.abs(totalNetProfit).toFixed(2)}`}
                         </p>
                         <span className={`text-[10px] font-bold ${totalNetProfit >= 0 ? 'text-emerald-500 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'}`}>
@@ -4760,9 +5378,9 @@ export default function ManualBarReplay({
                         </span>
                       </div>
 
-                      <div className="bg-gray-50 dark:bg-[#0f1422] p-3 rounded-xl border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-50 dark:bg-[#0f1422] px-3 py-2 rounded-xl border border-gray-200 dark:border-white/10">
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 font-medium">胜率 (Win Rate)</p>
-                        <p className="text-base sm:text-lg font-bold font-mono mt-1 text-gray-900 dark:text-white">
+                        <p className="text-base sm:text-lg font-bold font-mono mt-0.5 leading-tight text-gray-900 dark:text-white">
                           {winRate}%
                         </p>
                         <span className="text-[10px] text-gray-500">
@@ -4770,9 +5388,9 @@ export default function ManualBarReplay({
                         </span>
                       </div>
 
-                      <div className="bg-gray-50 dark:bg-[#0f1422] p-3 rounded-xl border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-50 dark:bg-[#0f1422] px-3 py-2 rounded-xl border border-gray-200 dark:border-white/10">
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 font-medium">利润因子 (Profit Factor)</p>
-                        <p className="text-base sm:text-lg font-bold font-mono mt-1 text-purple-600 dark:text-purple-400">
+                        <p className="text-base sm:text-lg font-bold font-mono mt-0.5 leading-tight text-purple-600 dark:text-purple-400">
                           {profitFactor}
                         </p>
                         <span className="text-[10px] text-gray-500 font-mono">
@@ -4780,9 +5398,9 @@ export default function ManualBarReplay({
                         </span>
                       </div>
 
-                      <div className="bg-gray-50 dark:bg-[#0f1422] p-3 rounded-xl border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-50 dark:bg-[#0f1422] px-3 py-2 rounded-xl border border-gray-200 dark:border-white/10">
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 font-medium">最大资金回撤 (Drawdown)</p>
-                        <p className="text-base sm:text-lg font-bold font-mono mt-1 text-rose-500 dark:text-rose-400">
+                        <p className="text-base sm:text-lg font-bold font-mono mt-0.5 leading-tight text-rose-500 dark:text-rose-400">
                           -${maxDrawdownAmount.toFixed(2)}
                         </p>
                         <span className="text-[10px] text-gray-500">
@@ -4790,9 +5408,9 @@ export default function ManualBarReplay({
                         </span>
                       </div>
 
-                      <div className="bg-gray-50 dark:bg-[#0f1422] p-3 rounded-xl border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-50 dark:bg-[#0f1422] px-3 py-2 rounded-xl border border-gray-200 dark:border-white/10">
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 font-medium">平均单笔盈亏 (Avg Trade)</p>
-                        <p className={`text-base sm:text-lg font-bold font-mono mt-1 ${parseFloat(avgTradeProfit) >= 0 ? 'text-emerald-500 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'}`}>
+                        <p className={`text-base sm:text-lg font-bold font-mono mt-0.5 leading-tight ${parseFloat(avgTradeProfit) >= 0 ? 'text-emerald-500 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'}`}>
                           {parseFloat(avgTradeProfit) >= 0 ? `+$${avgTradeProfit}` : `-$${Math.abs(parseFloat(avgTradeProfit))}`}
                         </p>
                         <span className="text-[10px] text-gray-500 font-mono">
@@ -4802,28 +5420,28 @@ export default function ManualBarReplay({
                     </div>
 
                     {/* Secondary Metric Grid */}
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 p-2.5 rounded-lg border border-gray-200 dark:border-white/10">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-white/10">
                         <p className="text-[10px] text-gray-500 dark:text-gray-400">平均盈亏比 (Avg R:R)</p>
                         <p className="text-sm font-bold font-mono text-purple-600 dark:text-purple-400">1:{avgRR}</p>
                       </div>
-                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 p-2.5 rounded-lg border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-white/10">
                         <p className="text-[10px] text-gray-500 dark:text-gray-400">均胜 / 均亏 (Win/Loss)</p>
                         <p className="text-sm font-bold font-mono text-gray-800 dark:text-gray-200">+${avgWin} / -${avgLoss}</p>
                       </div>
-                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 p-2.5 rounded-lg border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-white/10">
                         <p className="text-[10px] text-gray-500 dark:text-gray-400">最大单笔盈利 (Max Win)</p>
                         <p className="text-sm font-bold font-mono text-emerald-500 dark:text-emerald-400">+${maxWin}</p>
                       </div>
-                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 p-2.5 rounded-lg border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-white/10">
                         <p className="text-[10px] text-gray-500 dark:text-gray-400">最大单笔亏损 (Max Loss)</p>
                         <p className="text-sm font-bold font-mono text-rose-500 dark:text-rose-400">-${maxLoss}</p>
                       </div>
-                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 p-2.5 rounded-lg border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-white/10">
                         <p className="text-[10px] text-gray-500 dark:text-gray-400">最长连胜 / 连亏</p>
                         <p className="text-sm font-bold font-mono text-gray-800 dark:text-gray-200">{maxConsecutiveWins} 胜 / {maxConsecutiveLosses} 亏</p>
                       </div>
-                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 p-2.5 rounded-lg border border-gray-200 dark:border-white/10">
+                      <div className="bg-gray-100/70 dark:bg-[#0f1422]/70 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-white/10">
                         <p className="text-[10px] text-gray-500 dark:text-gray-400">夏普比率 (Sharpe Ratio)</p>
                         <p className="text-sm font-bold font-mono text-purple-600 dark:text-purple-400">{sharpeRatio}</p>
                       </div>

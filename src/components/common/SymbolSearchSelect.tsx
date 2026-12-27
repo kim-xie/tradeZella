@@ -136,7 +136,7 @@ export default function SymbolSearchSelect({
           }}
           onKeyDown={handleKeyDown}
           placeholder={isOpen ? (value || placeholder) : (value || placeholder)}
-          className="w-full py-2 pr-16 text-xs sm:text-sm bg-transparent border-0 text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-0 font-medium"
+          className={`w-full py-2 ${searchQuery ? 'pr-14' : 'pr-8'} text-xs sm:text-sm bg-transparent border-0 text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-0 font-medium`}
         />
 
         {/* Clear & Dropdown toggle buttons */}
